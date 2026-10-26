@@ -56,13 +56,10 @@ Everything runs on your machine. No data leaves except standard Telegram API cal
 Runs on **Linux, macOS, and Windows**. On Windows, use PowerShell or Windows
 Terminal (for clean QR rendering) and make sure `ffmpeg` is on your `PATH`.
 
-**GPU vs CPU:** embedding runs on the GPU automatically if a CUDA PyTorch is
-installed. The recommended default `google/siglip2-base-patch16-224` is the
-best local balance we measured here: on real StickerRadar retrieval tests it was
-very close to `siglip2-so400m`, but with much lower RAM/VRAM use. On GPUs with
-more headroom you can A/B heavier models such as `siglip2-so400m`. The
-`Qwen/Qwen3-VL-Embedding-2B` option is stronger on quality, but on this 6 GB GPU
-it hit CUDA OOM for image retrieval and only worked reliably on CPU.
+**Model runtime:** the lightweight default is an experimental EmbeddingGemma 2
+GGUF Q6 with a Q8 multimodal projector, running via a separate llama.cpp
+server on CPU. It does not require PyTorch. Previous SigLIP2 backends remain
+available using `uv sync --extra hf`, and their vectors are retained.
 
 ---
 
@@ -87,6 +84,17 @@ source .venv/bin/activate        # bash / zsh
 pip install -e .
 ```
 
+### Local EmbeddingGemma 2 (lightweight runtime)
+
+Explicitly place `embeddinggemma-2-UD-Q6_K_XL.gguf` and `mmproj-Q8_0.gguf`
+from Unsloth in `data/models/embeddinggemma-2/`. Place a compatible
+`llama-server` and its shared libraries in `data/runtimes/llama-b11827/`.
+The backend runs its own server on `127.0.0.1:19993` and never upgrades
+the host's llama.cpp installation.
+
+Set `MODEL_NAME=google/embeddinggemma-2-gguf` and run a bounded sync with
+`python -m app sync --yes --limit 20`. Keep older indexes for rollback.
+
 ### Text embedding branch (optional)
 
 The dedicated Qwen3 text branch improves paraphrase and Russian/English matching
@@ -102,12 +110,8 @@ TEXT_EMBED_LLAMA_SERVER_PATH=/path/to/llama-server
 
 Run `python -m app sync --text-embed-backfill` after OCR text is already indexed.
 
-Optional: animated `.tgs` sticker support (may require native libs):
-
-```bash
-uv add rlottie-python   # primary renderer
-# or: uv add lottie cairosvg  # safe fallback renderer
-```
+Animated `.tgs` sticker rendering is included and uses the safe
+`python-lottie`/Cairo renderer. No native `rlottie` installation is needed.
 
 ---
 
@@ -220,8 +224,18 @@ uv run python -m app <command>
 | `/start` | Welcome and usage hint |
 | `/sync` | Full sync (shows live progress) |
 | `/status` | Index stats |
+| `/gif sleepy cat` | Search only GIFs currently saved in Telegram |
+| `/sticker laughing cat` | Search only currently installed, favorite, or recent stickers |
+| `/models` | Show active model status and copy-paste install commands |
 | `/help` | Search examples |
-| Any text | Search query — returns top results |
+| Any text | Search the full local archive, including previously removed media |
+
+The `gif: sleepy cat` and `sticker: laughing cat` prefixes work like the
+corresponding commands. The media filter is preserved when using **More 10**.
+Archived items are never deleted merely because Telegram no longer lists them.
+
+For repeatable semantic search measurements against the currently saved GIFs:
+`python -m scripts.eval_curated_search --media-kind gif --active-only`.
 
 ---
 
@@ -233,9 +247,17 @@ Re-running `sync` is safe and efficient. The pipeline only processes items that 
 - Removed a pack from Telegram? The local copy stays (use `stats` to track disk usage).
 - Existing items with `download_status=ok` are never re-downloaded.
 
-**Changing the model is explicit:** install the selected model artifact first with
-`python -m app model install ... --yes`, then switch `MODEL_NAME` and run `sync`.
-Runtime never downloads model weights, even during `sync`.
+**Changing or restoring the model is explicit:** send `/models` to the bot. It
+shows the exact copy-paste command for the active model. For the recommended
+default, the sequence is:
+
+```bash
+uv run python -m app model install --id embedding:siglip2-base --yes
+uv run python -m app sync --reindex
+```
+
+If you installed with a normal virtualenv instead of uv, replace `uv run python`
+with `python`. Runtime never downloads model weights during `sync` or search.
 
 To force a full rebuild after changing `FRAME_COUNT` (frame structure changes):
 
