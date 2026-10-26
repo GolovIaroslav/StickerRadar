@@ -54,3 +54,30 @@ def test_summary_counts_gain_loss_and_mrr():
     assert stats["translated"]["new_top10_hits"] == 1
     assert stats["translated"]["lost_top10_hits"] == 1
     assert stats["translated"]["changed_ranks"] == 2
+
+
+def test_active_media_filter_in_default_mixed_mode():
+    import sqlite3
+
+    from scripts.eval_translation_expansion import active_media_ids
+
+    db = sqlite3.connect(":memory:")
+    db.execute(
+        "CREATE TABLE media_items(id INTEGER, media_kind TEXT, is_installed INTEGER,"
+        " is_favorite INTEGER, is_recent INTEGER, is_saved_gif INTEGER)"
+    )
+    db.executemany(
+        "INSERT INTO media_items VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (1, "sticker", 1, 0, 0, 0),
+            (2, "sticker", 0, 0, 0, 0),
+            (3, "sticker", 0, 1, 0, 0),
+            (4, "gif", 0, 0, 0, 1),
+            (5, "gif", 0, 0, 0, 0),
+        ],
+    )
+    assert active_media_ids(db, "sticker") == {1, 3}
+    assert active_media_ids(db, "gif") == {4}
+    assert active_media_ids(db, "mixed") == {1, 3, 4}
+    with pytest.raises(ValueError):
+        active_media_ids(db, "file")

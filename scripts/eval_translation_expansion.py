@@ -26,6 +26,23 @@ def digest(path: Path) -> str:
     return h.hexdigest()
 
 
+def active_media_ids(conn: sqlite3.Connection, media_kind: str) -> set[int]:
+    """Mirror bot active-only membership for scoped and default mixed searches."""
+    if media_kind not in ("sticker", "gif", "mixed"):
+        raise ValueError("Unsupported evaluation media kind")
+    stickers = ("media_kind='sticker' AND "
+                "(is_installed=1 OR is_favorite=1 OR is_recent=1)")
+    gifs = "media_kind='gif' AND is_saved_gif=1"
+    predicate = {
+        "sticker": stickers,
+        "gif": gifs,
+        "mixed": f"({stickers}) OR ({gifs})",
+    }[media_kind]
+    return {int(row[0]) for row in conn.execute(
+        "SELECT id FROM media_items WHERE " + predicate
+    )}
+
+
 def merge_ranked(
     original: list[Any],
     translated: list[Any],
@@ -94,7 +111,7 @@ def main() -> int:
     for flag in ("db-snapshot", "corpus", "translations", "output"):
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument("--reference", type=Path)
-    parser.add_argument("--media-kind", choices=("sticker", "gif"), default="sticker")
+    parser.add_argument("--media-kind", choices=("sticker", "gif", "mixed"), default="sticker")
     parser.add_argument("--active-only", action="store_true")
     args = parser.parse_args()
     paths = [args.db_snapshot.resolve(), args.corpus.resolve(),
@@ -116,14 +133,7 @@ def main() -> int:
         media_count = conn.execute("SELECT count(*) FROM media_items").fetchone()[0]
         active_ids = None
         if args.active_only:
-            filter_sql = ("is_saved_gif=1" if args.media_kind == "gif"
-                          else "(is_installed=1 OR is_favorite=1 OR is_recent=1)")
-            active_ids = {
-                row[0] for row in conn.execute(
-                    "SELECT id FROM media_items WHERE media_kind=? AND " + filter_sql,
-                    (args.media_kind,),
-                )
-            }
+            active_ids = active_media_ids(conn, args.media_kind)
 
     corpus = json.loads(corpus_file.read_text(encoding="utf-8"))
     translations = json.loads(translations_file.read_text(encoding="utf-8"))
@@ -158,6 +168,7 @@ def main() -> int:
     search._get_text_embedder = lambda: text
 
     names = ("original", "translated", "rrf_translated_050", "rrf_translated_100")
+    search_kind = None if args.media_kind == "mixed" else args.media_kind
     result_rows: list[dict] = []
     times: list[float] = []
     started = time.perf_counter()
@@ -166,10 +177,10 @@ def main() -> int:
             query = case["en"]
             translated_query = translation["ru_translation"]
             begin = time.perf_counter()
-            original = search.search(query, top_k=100, media_kind=args.media_kind,
+            original = search.search(query, top_k=100, media_kind=search_kind,
                                      active_only=args.active_only)
             translated = search.search(
-                translated_query, top_k=100, media_kind=args.media_kind,
+                translated_query, top_k=100, media_kind=search_kind,
                 active_only=args.active_only
             )
             results = {
