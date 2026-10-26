@@ -118,7 +118,7 @@
 (() => {
   "use strict";
   const $ = id => document.getElementById(id);
-  const mediaPattern = /^images\/(M-[0-9]{3}-[0-9a-f]{8})\.png$/;
+  const mediaPattern = /^images\/(M-[0-9]{3}-(?:[0-9a-f]{8}|[0-9a-f]{12}))\.png$/;
   let documentData = null;
   let entries = [];
   let index = 0;

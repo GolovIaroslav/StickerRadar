@@ -83,7 +83,9 @@ async function run() {
   if (!fileNode.nodeId) throw Error("File input missing");
   await devtools("DOM.setFileInputFiles", {nodeId: fileNode.nodeId, files: [jsonFile]});
   await evaluate("document.getElementById('sourceFile').dispatchEvent(new Event('change',{bubbles:true}))");
-  await waitUntil(async () => (await evaluate("document.getElementById('progress').max")) === expected);
+  await waitUntil(async () => (await evaluate(
+    "document.getElementById('review').hidden === false && document.getElementById('progress').max === " + expected
+  )) === true);
   assert.equal(await evaluate("document.getElementById('progress').value"), 0);
   assert.equal(await evaluate("document.getElementById('review').hidden"), false);
   assert.match(await evaluate("document.getElementById('mediaPreview').getAttribute('src')"), /^images\/M-/);
@@ -91,15 +93,22 @@ async function run() {
   assert.equal(await evaluate("document.getElementById('save').disabled"), false);
   await evaluate("document.querySelector('[data-grade=\"3\"]').click()");
   assert.equal(await evaluate("document.getElementById('progress').value"), 1);
-  assert.equal(await evaluate("document.getElementById('position').textContent"), "Image 2 of " + expected);
-  await evaluate("document.getElementById('previous').click()");
-  assert.equal(await evaluate("document.getElementById('position').textContent"), "Image 1 of " + expected);
-  await evaluate("document.getElementById('next').click()");
-  assert.equal(await evaluate("document.getElementById('position').textContent"), "Image 2 of " + expected);
-  await evaluate("document.getElementById('nextMissing').click()");
-  assert.equal(await evaluate("document.getElementById('position').textContent"), "Image 3 of " + expected);
-  await evaluate("document.getElementById('previous').click()");
-  assert.equal(await evaluate("document.getElementById('position').textContent"), "Image 2 of " + expected);
+  if (expected >= 3) {
+    assert.equal(await evaluate("document.getElementById('position').textContent"), "Image 2 of " + expected);
+    await evaluate("document.getElementById('previous').click()");
+    assert.equal(await evaluate("document.getElementById('position').textContent"), "Image 1 of " + expected);
+    await evaluate("document.getElementById('next').click()");
+    assert.equal(await evaluate("document.getElementById('position').textContent"), "Image 2 of " + expected);
+    await evaluate("document.getElementById('nextMissing').click()");
+    assert.equal(await evaluate("document.getElementById('position').textContent"), "Image 3 of " + expected);
+    await evaluate("document.getElementById('previous').click()");
+    assert.equal(await evaluate("document.getElementById('position').textContent"), "Image 2 of " + expected);
+  } else {
+    assert.equal(await evaluate("document.getElementById('position').textContent"), "Image 1 of " + expected);
+    assert.equal(await evaluate("document.getElementById('next').disabled"), true);
+    await evaluate("document.getElementById('nextMissing').click()");
+    assert.match(await evaluate("document.getElementById('status').textContent"), /All images graded/);
+  }
   await devtools("Emulation.setDeviceMetricsOverride", {
     width: 390, height: 844, deviceScaleFactor: 1, mobile: true,
   });
@@ -116,7 +125,7 @@ async function run() {
   await devtools("Input.dispatchKeyEvent", {
     type: "keyUp", key: "2", code: "Digit2", windowsVirtualKeyCode: 50,
   });
-  assert.equal(await evaluate("document.getElementById('progress').value"), 2);
+  assert.equal(await evaluate("document.getElementById('progress').value"), Math.min(2, expected));
   // Headless downloads must never write into the user's ordinary Downloads.
   await devtools("Page.setDownloadBehavior", {behavior: "allow", downloadPath: profile});
   await evaluate("document.getElementById('save').click()");
@@ -125,12 +134,13 @@ async function run() {
     return matches.length ? path.join(profile, matches[0]) : null;
   });
   const saved = JSON.parse(fs.readFileSync(download, "utf8"));
-  assert.equal(saved.queries.flatMap(x => x.items).filter(x => x.grade !== null).length, 2);
-  assert.equal(saved.queries.flatMap(x => x.items).find(x => x.grade !== null).grade, 3);
+  assert.equal(saved.queries.flatMap(x => x.items).filter(x => x.grade !== null).length, Math.min(2, expected));
+  assert.equal(saved.queries.flatMap(x => x.items).find(x => x.grade !== null).grade, expected >= 3 ? 3 : 2);
   await devtools("DOM.setFileInputFiles", {nodeId: fileNode.nodeId, files: [download]});
   await evaluate("document.getElementById('sourceFile').dispatchEvent(new Event('change',{bubbles:true}))");
-  await waitUntil(async () => (await evaluate("document.getElementById('progress').value")) === 2);
-  assert.equal(await evaluate("document.getElementById('position').textContent"), "Image 3 of " + expected);
+  await waitUntil(async () => (await evaluate("document.getElementById('progress').value")) === Math.min(2, expected));
+  assert.equal(await evaluate("document.getElementById('position').textContent"),
+               "Image " + Math.min(3, expected) + " of " + expected);
   const malicious = JSON.parse(fs.readFileSync(jsonFile, "utf8"));
   malicious.queries[0].items[0].image = "https://example.net/private.png";
   const badfile = path.join(profile, "bad-review.json");
@@ -138,7 +148,7 @@ async function run() {
   await devtools("DOM.setFileInputFiles", {nodeId: fileNode.nodeId, files: [badfile]});
   await evaluate("document.getElementById('sourceFile').dispatchEvent(new Event('change',{bubbles:true}))");
   await waitUntil(async () => (await evaluate("document.getElementById('status').classList.contains('error')")) === true);
-  assert.equal(await evaluate("document.getElementById('progress').value"), 2);
+  assert.equal(await evaluate("document.getElementById('progress').value"), Math.min(2, expected));
   console.log("PASS: " + expected + " images load; mouse/keyboard rate, export & resume, hostile URL rejected, mobile fits");
 }
 
