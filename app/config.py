@@ -211,7 +211,7 @@ def _assign_from_env() -> None:
     LOGS_DIR = DATA_DIR / "logs"
     EVAL_DIR = DATA_DIR / "eval"
 
-    MODEL_NAME = _str("MODEL_NAME", "google/siglip2-large-patch16-256")
+    MODEL_NAME = _str("MODEL_NAME", "google/embeddinggemma-2-gguf")
     MODEL_ROOT = _path("MODEL_ROOT", DATA_DIR / "models")
     MODEL_AUTO_DOWNLOAD = _bool("MODEL_AUTO_DOWNLOAD", False)
     EMBEDDING_MODEL_PATH = _optional_str("EMBEDDING_MODEL_PATH")

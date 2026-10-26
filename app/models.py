@@ -35,6 +35,23 @@ class ModelEntry:
 
 
 REGISTRY: list[ModelEntry] = [
+    ModelEntry(
+        key="google/embeddinggemma-2-gguf",
+        loader="gguf",
+        params="0.74B",
+        size="~804 MB (Unsloth Q6 model + Q8 multimodal projector)",
+        license="Apache-2.0",
+        quality="better",
+        langs="100+ languages; local text/image/audio/video shared space",
+        verified=True,
+        experimental=True,
+        notes=(
+            "Experimental text/image replacement for SigLIP2 using CPU-only llama.cpp. "
+            "Uses Unsloth Q6 model and Q8 vision projector. Does not require PyTorch. "
+            "Install GGUF model and compatible llama.cpp runtime explicitly, "
+            "then reindex in bounded batches; never assumes old SigLIP vectors are compatible."
+        ),
+    ),
     # ── Default: best clean-license multilingual option ───────────────────────
     ModelEntry(
         key="google/siglip2-so400m-patch16-384",

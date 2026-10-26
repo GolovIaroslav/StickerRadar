@@ -27,21 +27,23 @@ classifiers = [
 dependencies = [
     "telethon>=1.36",
     "aiogram>=3.13",
-    "sentence-transformers>=3.0",
     "Pillow>=10.0",
     "numpy>=1.24",
     "python-dotenv>=1.0",
     "aiofiles>=23.0",
     "qrcode>=8.2",
     "rich>=13.0",
-    "torchvision>=0.27.1",
+    "lottie>=0.7",
+    "cairosvg>=2.7",
 ]
 
 [project.optional-dependencies]
-# TGS (animated sticker) rendering — primary method
-tgs = ["rlottie-python"]
-# TGS fallback renderer
-lottie = ["lottie>=0.7", "cairosvg>=2.7"]
+# HF SigLIP2 / other PyTorch vision models are still supported, but are not
+# required by the new local GGUF model or the OCR-only fallback.
+hf = ["sentence-transformers>=3.0", "torchvision>=0.27.1"]
+# Kept for compatibility with existing `--extra tgs` installs. The production
+# preview pipeline uses the safe python-lottie renderer from base dependencies.
+tgs = []
 # OCR on sticker text (pulls PyTorch + OpenCV ~2 GB)
 ocr = ["easyocr>=1.7.2"]
 # MobileCLIP2 backend

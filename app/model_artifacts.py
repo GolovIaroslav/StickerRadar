@@ -5,9 +5,9 @@ or initializes a model runtime.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
-import os
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,16 @@ class Artifact:
 
 
 ARTIFACTS: tuple[Artifact, ...] = (
+    Artifact(
+        key="embedding:embeddinggemma2-gguf",
+        capability="embedding",
+        label="EmbeddingGemma 2 (Unsloth Q6 + Q8 projector)",
+        source="unsloth/embeddinggemma-2-GGUF",
+        size="~804 MB combined",
+        license="Apache-2.0",
+        files=("embeddinggemma-2-UD-Q6_K_XL.gguf", "mmproj-Q8_0.gguf"),
+        notes="GGUF runtime for local text-image retrieval. Requires llama.cpp build >= b11457.",
+    ),
     Artifact(
         key="embedding:siglip2-base",
         capability="embedding",
@@ -146,7 +156,35 @@ def resolve_local_path(source: str, configured_path: str | Path | None = None) -
     return _hf_cache_path(source)
 
 
+def default_model_path(source: str) -> Path:
+    """Return the canonical local directory used by the explicit installer."""
+    from app import config
+
+    safe_name = source.replace("/", "-").replace(":", "-")
+    prefix = "" if source.startswith("embedding:") else "embedding-"
+    return Path(config.MODEL_ROOT).expanduser() / f"{prefix}{safe_name}"
+
+
+def resolve_model_path(source: str, configured_path: str | Path | None = None) -> Path | None:
+    """Resolve a model from config, the canonical installer directory, or HF cache."""
+    resolved = resolve_local_path(source, configured_path)
+    if resolved is not None:
+        return resolved
+    for artifact in ARTIFACTS:
+        if artifact.capability == "embedding" and artifact.source == source:
+            artifact_path = default_model_path(artifact.key)
+            if artifact_path.exists():
+                return artifact_path.resolve()
+    canonical = default_model_path(source)
+    return canonical.resolve() if canonical.exists() else None
+
+
 def artifact_ready(artifact: Artifact, configured_path: str | Path | None = None) -> bool:
+    if artifact.key == "embedding:embeddinggemma2-gguf" and not configured_path:
+        from app import config
+
+        root = config.MODEL_ROOT / "embeddinggemma-2"
+        return root.is_dir() and all((root / filename).is_file() for filename in artifact.files)
     if artifact.capability in {"ocr"} and artifact.key in {"ocr:easyocr", "ocr:rapidocr"}:
         return False  # dependency-specific checks live in the backend, never download here
     if artifact.components:

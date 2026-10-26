@@ -22,6 +22,7 @@ from app import config
 
 _EMBED_BATCH_SIZE = 32
 _TEXT_MAX_LEN = 64
+_GEMMA2_GGUF = "google/embeddinggemma-2-gguf"
 
 
 def _l2(arr: np.ndarray) -> np.ndarray:
@@ -212,11 +213,17 @@ class Embedder:
         with self._lock:
             if self._backend is None:
                 return False
+            backend = self._backend
             self._backend = None
             self._last_use = 0.0
+        if callable(getattr(backend, "close", None)):
+            backend.close()
         try:
             import torch
-            torch.cuda.empty_cache()
+            # Do not create a CUDA context solely to clear it: that context
+            # itself remains visible in nvidia-smi (~160 MiB) until exit.
+            if torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
         except Exception:
             pass
         print("Embedding model unloaded.")
@@ -254,17 +261,21 @@ class Embedder:
             pass
 
     def _build(self, device: str):
+        if config.MODEL_NAME == _GEMMA2_GGUF:
+            from app.gguf_embed import GGUFBackend
+
+            return GGUFBackend()
         import os
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         from app.errors import ModelNotInstalled
-        from app.model_artifacts import resolve_local_path
+        from app.model_artifacts import resolve_model_path
         from app.models import get as registry_get
         entry = registry_get(config.MODEL_NAME)
 
         # Runtime is intentionally local-only. A configured HF id is not a
         # permission to download it; the explicit model installer must prepare it.
         configured = config.EMBEDDING_MODEL_PATH or (config.MODEL_NAME if Path(config.MODEL_NAME).exists() else None)
-        local = resolve_local_path(entry.key if entry else config.MODEL_NAME, configured)
+        local = resolve_model_path(entry.key if entry else config.MODEL_NAME, configured)
         if local is None:
             raise ModelNotInstalled(
                 f"Embedding model '{config.MODEL_NAME}' is not installed locally. "
@@ -309,7 +320,8 @@ class Embedder:
             if self._load_error is not None:
                 raise self._load_error
 
-            device = _resolve_device(config.DEVICE)
+            # The local GGUF runtime does not import torch or CUDA libraries.
+            device = "cpu" if config.MODEL_NAME == _GEMMA2_GGUF else _resolve_device(config.DEVICE)
             if device == "cuda":
                 from app.models import get as registry_get
                 entry = registry_get(config.MODEL_NAME)
@@ -346,14 +358,20 @@ class Embedder:
             return self._backend
 
     def embed_image(self, path: Path) -> np.ndarray:
-        img = Image.open(path).convert("RGB")
+        mode = "RGBA" if config.MODEL_NAME == _GEMMA2_GGUF else "RGB"
+        with Image.open(path) as opened:
+            img = opened.convert(mode)
         backend = self._get()
         return backend.encode_images([img])[0]
 
     def embed_images(self, paths: list[Path]) -> list[np.ndarray]:
         if not paths:
             return []
-        imgs = [Image.open(p).convert("RGB") for p in paths]
+        mode = "RGBA" if config.MODEL_NAME == _GEMMA2_GGUF else "RGB"
+        imgs = []
+        for path in paths:
+            with Image.open(path) as opened:
+                imgs.append(opened.convert(mode))
         backend = self._get()
         out: list[np.ndarray] = []
         for i in range(0, len(imgs), _EMBED_BATCH_SIZE):
@@ -363,6 +381,11 @@ class Embedder:
 
     def embed_text(self, text: str) -> np.ndarray:
         return self._get().encode_text([text])[0]
+
+    def embed_document_text(self, text: str) -> np.ndarray:
+        backend = self._get()
+        encoder = getattr(backend, "encode_document_text", backend.encode_text)
+        return encoder([text])[0]
 
     def embed_texts(self, texts: list[str]) -> list[np.ndarray]:
         if not texts:

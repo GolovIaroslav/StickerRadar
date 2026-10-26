@@ -61,3 +61,34 @@ def test_ocr_install_plan_skips_noop_lines():
     lines = install_plan_lines(embedding_install="No extra install needed", ocr_install="No extra install")
 
     assert lines == ["No extra installs are required for the selected embedding + OCR setup."]
+
+
+def test_telegram_install_command_is_copy_pasteable():
+    from app.model_installer import install_command, installation_id_for_model
+
+    install_id = installation_id_for_model("google/siglip2-base-patch16-224")
+
+    assert install_id == "embedding:siglip2-base"
+    assert install_command(install_id) == (
+        "uv run python -m app model install --id embedding:siglip2-base --yes"
+    )
+
+
+def test_registry_model_install_command_uses_the_model_name():
+    from app.model_installer import install_command, installation_id_for_model
+
+    install_id = installation_id_for_model("google/siglip2-large-patch16-256")
+
+    assert install_id == "google/siglip2-large-patch16-256"
+    assert "--id google/siglip2-large-patch16-256 --yes" in install_command(install_id)
+
+
+def test_installer_directory_is_resolved_by_runtime(monkeypatch, tmp_path):
+    from app import config
+    from app.model_artifacts import resolve_model_path
+
+    model_dir = tmp_path / "embedding-siglip2-base"
+    model_dir.mkdir()
+    monkeypatch.setattr(config, "MODEL_ROOT", tmp_path)
+
+    assert resolve_model_path("google/siglip2-base-patch16-224") == model_dir.resolve()
