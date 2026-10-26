@@ -248,7 +248,16 @@ def _is_current_media(row: Any) -> bool:
 
 
 def _ocr_token_key(token: str) -> str:
-    key = token.lower().translate(_OCR_LOOKALIKE)
+    original = token.lower()
+    key = original.translate(_OCR_LOOKALIKE)
+    # Correct only Cyrillic-dominant OCR words. Counting characters after
+    # lookalike translation would also rewrite ordinary English words.
+    cyrillic = sum("\u0400" <= ch <= "\u052f" for ch in original)
+    latin = sum("a" <= ch <= "z" for ch in original)
+    if cyrillic >= 2 and cyrillic > latin:
+        key = key.replace("h", "н")
+        if key.endswith("ться"):
+            key = key[:-4] + "тся"
     return _OCR_STATE_SYNONYMS.get(key, key)
 
 

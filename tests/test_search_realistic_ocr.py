@@ -88,3 +88,24 @@ def test_english_function_words_cannot_activate_ocr_fuzzy_ranking():
         '"Friday"* AND "sucks"*'
     )
     assert _fts_query_str("a an in the") is None
+
+
+def test_cyrillic_dominant_ocr_repairs_latin_h_in_short_word():
+    from app.search import _ocr_token_key, ocr_text_match_score
+
+    assert _ocr_token_key("поh") == _ocr_token_key("пон")
+    assert ocr_text_match_score("пон", "поh") >= 0.95
+
+
+def test_cyrillic_dominant_ocr_recovers_missing_soft_sign_before_tsya():
+    from app.search import ocr_text_match_score
+
+    assert ocr_text_match_score("мыться", "mытся") >= 0.95
+
+
+def test_cyrillic_ocr_repair_does_not_touch_english_mixed_confusable():
+    from app.search import _ocr_token_key, ocr_text_match_score
+
+    assert _ocr_token_key("hеllo") == _ocr_token_key("hello")
+    assert ocr_text_match_score("this Friday sucks", "this person has an issue") == 0.0
+    assert ocr_text_match_score("нет", "hеt") == 0.0
