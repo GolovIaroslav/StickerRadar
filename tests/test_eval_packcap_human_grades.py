@@ -86,3 +86,26 @@ def test_aggregate_rejects_private_mapping_mismatch():
     mapping["queries"][0]["cap6_ids_private"] = [1, 2, 3, 4]
     with pytest.raises(ValueError, match="mapping is inconsistent"):
         aggregate(ablation, mapping, *forms)
+
+
+
+def test_packet_images_are_hash_verified_before_grading(tmp_path):
+    from scripts.eval_packcap_human_grades import verify_packet_images
+    from scripts.eval_vlm_caption_shadow import hash_file
+
+    images = tmp_path / "images"
+    images.mkdir()
+    data = images / "M-001.png"
+    data.write_bytes(b"first image")
+    mapping = {
+        "snapshot_sha256": "snapshot",
+        "media": {"10": {
+            "blind_code": "M-001", "image_sha256": hash_file(data),
+        }},
+    }
+    verify_packet_images(mapping, tmp_path / "mapping_PRIVATE.json", "snapshot")
+    with pytest.raises(ValueError, match="snapshot"):
+        verify_packet_images(mapping, tmp_path / "mapping_PRIVATE.json", "changed")
+    data.write_bytes(b"silently changed image")
+    with pytest.raises(ValueError, match="altered"):
+        verify_packet_images(mapping, tmp_path / "mapping_PRIVATE.json", "snapshot")

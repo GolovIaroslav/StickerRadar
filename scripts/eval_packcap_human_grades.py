@@ -160,6 +160,15 @@ def aggregate(data: dict, mapping: dict, a: dict, b: dict) -> dict:
     }
 
 
+def verify_packet_images(mapping: dict, mapping_path: Path, snapshot_hash: str) -> None:
+    if mapping.get("snapshot_sha256") != snapshot_hash:
+        raise ValueError("Grading packet snapshot differs from source A/B")
+    for info in mapping["media"].values():
+        path = mapping_path.parent / "images" / (info["blind_code"] + ".png")
+        if not path.is_file() or hash_file(path) != info["image_sha256"]:
+            raise ValueError(f"Blinded image missing or altered: {info['blind_code']}")
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     for field in ("ablation", "private-mapping", "review-a", "review-b", "output"):
@@ -177,6 +186,7 @@ def main() -> int:
     mapping = json.loads(map_path.read_text(encoding="utf-8"))
     if mapping.get("source_ablation_sha256") != hash_file(ablation):
         p.error("Private mapping is not bound to original verified A/B")
+    verify_packet_images(mapping, map_path, data["snapshot_sha256"])
     result = aggregate(
         data, mapping, json.loads(a_path.read_text(encoding="utf-8")),
         json.loads(b_path.read_text(encoding="utf-8")),
