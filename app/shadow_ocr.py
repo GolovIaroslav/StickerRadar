@@ -34,12 +34,14 @@ class ShadowOCRResult:
 
 
 def _worker_python() -> str:
-    raw = config.OCR_SHADOW_PYTHON.strip()
+    from app import config as runtime_config
+
+    raw = runtime_config.OCR_SHADOW_PYTHON.strip()
     if not raw:
         raise ModelNotInstalled(
             "OCR_SHADOW_PYTHON is not set. Create a Python <=3.12 PaddleOCR venv and set it."
         )
-    path = Path(raw).expanduser()
+    path = _configured_path(raw)
     # Keep the venv executable path itself: resolving it follows the usual
     # ``venv/bin/python -> base-python`` symlink and loses the venv prefix.
     resolved = str(path.absolute()) if path.is_file() else shutil.which(raw)
@@ -49,13 +51,21 @@ def _worker_python() -> str:
 
 
 def _model_dir(value: str, key: str) -> Path:
-    path = Path(value).expanduser()
+    path = _configured_path(value)
     if not value or not path.is_dir():
         raise ModelNotInstalled(
             f"{key} is not an installed local directory. "
             "Install explicitly with: python -m app model install --id ocr:ppocrv5-eslav"
         )
     return path.resolve()
+
+
+def _configured_path(raw: str) -> Path:
+    """Resolve relative model paths against the .env, never process cwd."""
+    from app import config as runtime_config
+
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() else runtime_config.ENV_FILE.parent / path
 
 
 def _validate_worker_runtime(worker_python: str) -> None:
@@ -83,6 +93,19 @@ def _validate_worker_runtime(worker_python: str) -> None:
         raise ModelNotInstalled(
             "OCR_SHADOW_PYTHON must point to a separate PaddleOCR virtual environment."
         )
+
+
+def is_ppocr_available() -> bool:
+    """Check local OCR prerequisites without downloading or loading model weights."""
+    if not config.OCR_SHADOW_ENABLED:
+        return False
+    try:
+        _validate_worker_runtime(_worker_python())
+        _model_dir(config.OCR_SHADOW_DET_DIR, "OCR_SHADOW_DET_DIR")
+        _model_dir(config.OCR_SHADOW_REC_DIR, "OCR_SHADOW_REC_DIR")
+    except (ModelNotInstalled, OSError):
+        return False
+    return True
 
 
 def run_ppocr_worker(paths: list[Path]) -> list[ShadowOCRResult]:

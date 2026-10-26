@@ -77,6 +77,17 @@ async def _run_metadata_sync(limit: int | None, client: TgUserClient | None = No
         for i, set_meta in enumerate(sets, start=1):
             print(f"Pack {i}/{len(sets)}: {set_meta.title!r} ({set_meta.count} stickers)")
             docs = await c.get_sticker_set_documents(set_meta)
+            if set_meta.count > 0 and not docs:
+                raise RuntimeError(
+                    f"Sticker pack {set_meta.short_name!r} unexpectedly returned no documents; "
+                    "source flags will not be cleared"
+                )
+            if len(docs) < set_meta.count:
+                raise RuntimeError(
+                    f"Sticker pack {set_meta.short_name!r} incomplete: "
+                    f"received {len(docs)} of {set_meta.count} documents; "
+                    "source flags will not be cleared"
+                )
             for doc in docs:
                 _upsert_sticker(doc, is_installed=True)
                 installed_ids.add(doc.tg_document_id)
@@ -102,7 +113,12 @@ async def _run_metadata_sync(limit: int | None, client: TgUserClient | None = No
             saved_gif_ids.add(doc.tg_document_id)
         print(f"  {len(gifs)} GIFs synced")
 
-        db.clear_stale_source_flags(installed_ids, favorite_ids, recent_ids, saved_gif_ids)
+        # A limited scan is not a complete inventory. Never use it to remove
+        # installed-pack membership for packs that were not inspected.
+        db.clear_stale_source_flags(
+            installed_ids, favorite_ids, recent_ids, saved_gif_ids,
+            clear_installed=limit is None,
+        )
 
     if client is not None:
         await _sync(client)
@@ -166,6 +182,9 @@ def _run_ocr(limit: int | None) -> None:
         return
 
     effective_backend = ocr_mod.effective_backend_name()
+    if effective_backend == "ppocrv5-eslav":
+        _run_ppocr_stage(limit)
+        return
     if effective_backend and effective_backend != config.OCR_BACKEND.lower():
         print(
             f"OCR primary backend '{config.OCR_BACKEND}' is unavailable; using '{effective_backend}' instead."
@@ -239,6 +258,76 @@ def _run_ocr(limit: int | None) -> None:
 
 
 
+def _run_ppocr_stage(limit: int | None) -> None:
+    """OCR previews in bounded batches, not one Paddle subprocess per sticker."""
+    from pathlib import Path
+    from app.ocr import current_provenance, normalize_text
+    from app.shadow_ocr import run_ppocr_worker
+
+    rows = db.list_pending_ocr(limit if limit is not None else 10 ** 9)
+    backend, model_ref, pipeline_version = current_provenance("ppocrv5-eslav")
+    if not rows:
+        print("No pending PP-OCR.")
+        return
+
+    completed = failed = 0
+    # Paddle model initialization costs several seconds per child process;
+    # reuse each load across a bounded batch of media (up to 300 frames).
+    batch_size = 60
+    for start in range(0, len(rows), batch_size):
+        batch = rows[start:start + batch_size]
+        pending = []
+        frame_paths = []
+        for row in batch:
+            frames = db.list_frames_for_media(row["id"])
+            pairs = [(frame, Path(frame["preview_path"])) for frame in frames]
+            if not pairs or not all(path.is_file() for _frame, path in pairs):
+                db.mark_ocr_failed(row["id"], "preview frames missing for PP-OCR")
+                failed += 1
+                continue
+            pending.append((row["id"], pairs))
+            frame_paths.extend(path for _frame, path in pairs)
+
+        if frame_paths:
+            try:
+                results = run_ppocr_worker(frame_paths)
+                if len(results) != len(frame_paths):
+                    raise RuntimeError("PP-OCR returned incorrect frame count")
+            except Exception as exc:
+                for media_id, _pairs in pending:
+                    db.mark_ocr_failed(media_id, f"PP-OCR batch failed: {str(exc)[:160]}")
+                    failed += 1
+                continue
+
+            offset = 0
+            for media_id, pairs in pending:
+                selected = results[offset:offset + len(pairs)]
+                offset += len(pairs)
+                if any(result.error for result in selected):
+                    db.mark_ocr_failed(media_id, "PP-OCR worker reported a frame error")
+                    failed += 1
+                    continue
+                parts = []
+                for (frame, _path), result in zip(pairs, selected, strict=True):
+                    norm = normalize_text(result.text)
+                    confidence = sum(result.scores) / len(result.scores) if result.scores else 0.0
+                    db.upsert_frame_ocr(
+                        frame["id"], result.text, norm, confidence,
+                        backend=backend, model_ref=model_ref,
+                        pipeline_version=pipeline_version,
+                    )
+                    if norm:
+                        parts.append(norm)
+                db.mark_ocr_ok(
+                    media_id, " ".join(parts), backend=backend,
+                    model_ref=model_ref, pipeline_version=pipeline_version,
+                )
+                completed += 1
+        print(f"PP-OCR {min(start + len(batch), len(rows))}/{len(rows)}")
+    print(f"PP-OCR complete: {completed} completed, {failed} failed")
+    _print_counts()
+
+
 def _run_ocr_text_embed(limit: int | None) -> None:
     config.ensure_dirs()
     db.get_conn()
@@ -260,7 +349,8 @@ def _run_ocr_text_embed(limit: int | None) -> None:
         print(f"OCR-text embed {i}/{total}: {row['tg_document_id']}")
         try:
             text = (row["ocr_text"] or "").strip()
-            text_vec = embedder.embed_text(text)
+            encode_caption = getattr(embedder, "embed_document_text", embedder.embed_text)
+            text_vec = encode_caption(text)
             db.upsert_media_text_embedding(
                 media_id=media_id,
                 model_name=embedder.model_name,
@@ -369,7 +459,8 @@ def _run_embed(limit: int | None, keep_previews: bool = False) -> None:
 
             ocr_text = (row["ocr_text"] or "").strip()
             if row["ocr_status"] == "ok" and ocr_text:
-                text_vec = embedder.embed_text(ocr_text)
+                encode_caption = getattr(embedder, "embed_document_text", embedder.embed_text)
+                text_vec = encode_caption(ocr_text)
                 db.upsert_media_text_embedding(
                     media_id=media_id,
                     model_name=embedder.model_name,
@@ -401,15 +492,15 @@ def _run_preview(limit: int | None) -> None:
     db.get_conn()
     ffmpeg = config.require_ffmpeg()
 
-    # Auto-detect FRAME_COUNT change and force a full reindex if it happened.
+    # Rebuilding an entire media library can exhaust disk space unexpectedly.
+    # Require an explicit command rather than deleting thousands of frames.
     current_fc = str(config.FRAME_COUNT)
     stored_fc = db.get_app_state("frame_count")
     if stored_fc is not None and stored_fc != current_fc:
-        print(
-            f"FRAME_COUNT changed {stored_fc} → {current_fc}: forcing full reindex.\n"
-            "  All preview frames and embeddings will be regenerated."
+        raise RuntimeError(
+            f"FRAME_COUNT changed from {stored_fc} to {current_fc}. "
+            "Run 'python -m app sync --reindex' explicitly to rebuild previews."
         )
-        db.force_reindex()
 
     rows = db.list_pending_previews(limit if limit is not None else 10 ** 9)
     total = len(rows)

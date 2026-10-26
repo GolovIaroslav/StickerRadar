@@ -173,7 +173,7 @@ class TgUserClient:
     async def get_installed_sticker_sets(self) -> list[StickerSetMeta]:
         result = await self._client(GetAllStickersRequest(hash=0))
         if isinstance(result, MessagesAllStickersNotModified):
-            return []
+            raise RuntimeError("Telegram returned NotModified for hash=0: refusing incomplete sticker sync")
         sets = []
         for s in result.sets:
             sets.append(
@@ -207,19 +207,19 @@ class TgUserClient:
     async def get_favorite_stickers(self) -> list[StickerDoc]:
         result = await self._client(GetFavedStickersRequest(hash=0))
         if isinstance(result, MessagesFavedStickersNotModified):
-            return []
+            raise RuntimeError("Telegram returned NotModified for favorites: refusing incomplete sync")
         return [_doc_to_sticker(d) for d in result.stickers]
 
     async def get_recent_stickers(self) -> list[StickerDoc]:
         result = await self._client(GetRecentStickersRequest(attached=False, hash=0))
         if isinstance(result, MessagesRecentStickersNotModified):
-            return []
+            raise RuntimeError("Telegram returned NotModified for recents: refusing incomplete sync")
         return [_doc_to_sticker(d) for d in result.stickers]
 
     async def get_saved_gifs(self) -> list[GifDoc]:
         result = await self._client(GetSavedGifsRequest(hash=0))
         if isinstance(result, MessagesSavedGifsNotModified):
-            return []
+            raise RuntimeError("Telegram returned NotModified for saved GIFs: refusing incomplete sync")
         return [_doc_to_gif(d) for d in result.gifs]
 
     async def download_document(

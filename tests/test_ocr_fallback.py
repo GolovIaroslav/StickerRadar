@@ -42,6 +42,8 @@ def test_ocr_frames_applies_fallback_only_to_flagged_items(monkeypatch):
 
     monkeypatch.setattr(ocr, "_ocr_easyocr", fake_primary)
     monkeypatch.setattr(ocr, "_ocr_glm", fake_fallback)
+    # The mocked backends are intentionally available without heavy packages.
+    monkeypatch.setattr(ocr, "is_backend_available", lambda backend: backend in {"easyocr", "glm-ocr"})
 
     paths = [Path("one.png"), Path("two.png"), Path("three.png")]
     out = ocr.ocr_frames(paths)

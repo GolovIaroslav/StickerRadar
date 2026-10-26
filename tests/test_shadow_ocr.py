@@ -140,3 +140,22 @@ def test_shadow_worker_path_may_be_a_venv_python_symlink(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "OCR_SHADOW_PYTHON", str(worker))
 
     assert shadow_ocr._worker_python() == str(worker.absolute())
+
+
+def test_shadow_worker_and_model_paths_are_relative_to_env_not_cwd(monkeypatch, tmp_path):
+    from app import config, shadow_ocr
+
+    root = tmp_path / "project"
+    worker = root / "data" / "venvs" / "ppocr" / "bin" / "python"
+    worker.parent.mkdir(parents=True)
+    worker.write_bytes(b"placeholder executable")
+    model = root / "data" / "models" / "ocr"
+    model.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.setattr(config, "ENV_FILE", root / ".env")
+    monkeypatch.setattr(config, "OCR_SHADOW_PYTHON", "data/venvs/ppocr/bin/python")
+    monkeypatch.chdir(elsewhere)
+
+    assert shadow_ocr._worker_python() == str(worker)
+    assert shadow_ocr._model_dir("data/models/ocr", "OCR_SHADOW_REC_DIR") == model

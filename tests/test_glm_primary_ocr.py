@@ -3,6 +3,35 @@ from __future__ import annotations
 import importlib
 from pathlib import Path
 
+import pytest
+
+
+def test_glm_ocr_does_not_claim_available_without_model_weights(monkeypatch):
+    from app import config, model_artifacts, ocr
+    from app.errors import ModelNotInstalled
+
+    monkeypatch.setattr(config, "OCR_MODEL_PATH", "")
+    monkeypatch.setattr(config, "OCR_LLM_REPO", "not-installed/GLM-OCR")
+    monkeypatch.setattr(model_artifacts, "resolve_local_path", lambda _repo: None)
+    monkeypatch.setattr(ocr.shutil, "which", lambda _name: "/usr/bin/llama-cli")
+
+    assert not ocr.is_backend_available("glm-ocr")
+    with pytest.raises(ModelNotInstalled, match="OCR_MODEL_PATH"):
+        ocr._ocr_glm([Path("text.png")])
+
+
+def test_glm_ocr_relative_local_model_path_uses_env_directory(monkeypatch, tmp_path):
+    from app import config, ocr
+
+    model = tmp_path / "models" / "local.gguf"
+    model.parent.mkdir()
+    model.write_bytes(b"local test file")
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / ".env")
+    monkeypatch.setattr(config, "OCR_MODEL_PATH", "models/local.gguf")
+    monkeypatch.setattr(ocr.shutil, "which", lambda _name: "/usr/bin/llama-cli")
+
+    assert ocr.is_backend_available("glm-ocr")
+    assert ocr._glm_model_path() == model
 
 def test_runtime_profile_recommendation_prefers_glm_when_llama_cpp_is_available():
     from app.setup_wizard import RuntimeProfile, choose_default_ocr_profile

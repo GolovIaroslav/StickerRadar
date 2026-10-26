@@ -8,14 +8,17 @@ Output convention:
 
 Supported formats:
     .webp (static)  → 1 frame  (pos 0.5)
-    .tgs            → FRAME_COUNT frames via rlottie-python, then python-lottie CLI
+    .tgs            → FRAME_COUNT frames via the safe python-lottie Cairo renderer
     .webm/.mp4/.gif → FRAME_COUNT frames via ffmpeg
 """
 from __future__ import annotations
 
+import gzip
+import json
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 from pathlib import Path
 
 from PIL import Image
@@ -122,13 +125,13 @@ def _extract_webp(row: sqlite3.Row) -> list[tuple[float, Path]]:
     return [(0.0, out)]
 
 
-def _extract_video(row: sqlite3.Row, ffmpeg: str) -> list[tuple[float, Path]]:
-    src = Path(row["local_path"])
-    out_dir = _preview_dir(row["id"])
+def _decode_video_frames(
+    src: Path, out_dir: Path, ffmpeg: str,
+) -> tuple[list[tuple[float, Path]], bool]:
     duration = _probe_duration(src)
-
     positions = _frame_positions(config.FRAME_COUNT)
     results: list[tuple[float, Path]] = []
+    invalid_color_space = False
     for i, pos in enumerate(positions):
         out = out_dir / f"frame_{i:03d}.png"
         ts = (duration * pos) if duration else 0.0
@@ -144,6 +147,9 @@ def _extract_video(row: sqlite3.Row, ffmpeg: str) -> list[tuple[float, Path]]:
             subprocess.run(cmd, capture_output=True, timeout=30, check=True)
         except subprocess.CalledProcessError as exc:
             stderr = (exc.stderr or b"").decode(errors="replace").strip()
+            if "invalid color space" in stderr.lower():
+                invalid_color_space = True
+                break
             if stderr:
                 print(f"    ffmpeg [{src.name}] frame {i}: {stderr[:200]}")
         except subprocess.TimeoutExpired:
@@ -165,69 +171,133 @@ def _extract_video(row: sqlite3.Row, ffmpeg: str) -> list[tuple[float, Path]]:
                     print(f"    ffmpeg [{src.name}] fallback: {stderr[:200]}")
             except subprocess.TimeoutExpired:
                 print(f"    ffmpeg [{src.name}] fallback: timed out")
-    return results
+    return results, invalid_color_space
 
 
-def _extract_tgs_rlottie(row: sqlite3.Row) -> list[tuple[float, Path]] | None:
+def _extract_video(row: sqlite3.Row, ffmpeg: str) -> list[tuple[float, Path]]:
+    src = Path(row["local_path"])
+    out_dir = _preview_dir(row["id"])
+    frames, invalid_color_space = _decode_video_frames(src, out_dir, ffmpeg)
+    if frames or not invalid_color_space or src.suffix.lower() != ".webm":
+        return frames
+
+    # Some VP9 stickers carry a reserved color-space flag, which FFmpeg
+    # rejects when converting to PNG. Patch only the bitstream metadata in
+    # a temporary copy (no re-encoding and no modifications to the source).
+    with tempfile.TemporaryDirectory(prefix="stickerradar-vp9-") as tmp:
+        repaired = Path(tmp) / "color-space.webm"
+        try:
+            subprocess.run(
+                [
+                    ffmpeg, "-y", "-nostdin", "-loglevel", "error",
+                    "-i", str(src), "-map", "0:v:0",
+                    "-c:v", "copy", "-bsf:v", "vp9_metadata=color_space=bt709",
+                    str(repaired),
+                ],
+                capture_output=True, timeout=30, check=True,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+            print(f"    ffmpeg [{src.name}]: VP9 color-space fallback failed: {exc}")
+            return frames
+        repaired_frames, _ = _decode_video_frames(repaired, out_dir, ffmpeg)
+        return repaired_frames
+
+
+def _load_tgs_renderer():
+    """Load the non-native TGS renderer used by the production preview pipeline."""
     try:
-        import rlottie_python as rl
+        from lottie.exporters.cairo import export_png
+        from lottie.parsers.tgs import parse_tgs
     except ImportError:
         return None
+    return parse_tgs, export_png
 
+
+def _normalize_scalar_keyframes(node: object) -> int:
+    """Repair scalar starts in animated keyframes for older python-lottie."""
+    count = 0
+    if isinstance(node, dict):
+        start = node.get("s")
+        if (
+            isinstance(node.get("t"), (int, float))
+            and not isinstance(node["t"], bool)
+            and isinstance(start, (int, float))
+            and not isinstance(start, bool)
+        ):
+            node["s"] = [start]
+            count += 1
+        for value in node.values():
+            count += _normalize_scalar_keyframes(value)
+    elif isinstance(node, list):
+        for value in node:
+            count += _normalize_scalar_keyframes(value)
+    return count
+
+
+def _load_scalar_tgs_animation(src: Path):
+    """Parse nonstandard scalar keyframes without patching lottie globals."""
+    from lottie.objects.animation import Animation
+
+    with gzip.open(src, "rb") as stream:
+        payload = stream.read(8 * 1024 * 1024 + 1)
+    if len(payload) > 8 * 1024 * 1024:
+        raise ValueError("TGS JSON exceeds the 8 MiB compatibility limit")
+    data = json.loads(payload)
+    count = _normalize_scalar_keyframes(data)
+    print(f"    python-lottie [{src.name}]: normalized {count} scalar keyframes")
+    return Animation.load(data)
+
+
+def _extract_tgs_lottie(row: sqlite3.Row) -> list[tuple[float, Path]]:
+    renderer = _load_tgs_renderer()
+    if renderer is None:
+        print("    python-lottie is unavailable; cannot render animated sticker previews")
+        return []
+
+    parse_tgs, export_png = renderer
     src = Path(row["local_path"])
     out_dir = _preview_dir(row["id"])
     try:
-        anim = rl.LottieAnimation.from_tgs(str(src))
-        n = anim.lottie_animation_get_totalframe()
-        if n <= 0:
-            return None
-        w, h = anim.lottie_animation_get_size()
+        try:
+            animation = parse_tgs(str(src))
+        except TypeError as exc:
+            if "NVector()" not in str(exc):
+                raise
+            animation = _load_scalar_tgs_animation(src)
+        # python-lottie parses unknown layer types into a generic Layer
+        # without matte_mode. Its SVG exporter then crashes on that layer,
+        # even when the remaining artwork is fully renderable.
+        layers = getattr(animation, "layers", None)
+        if layers is not None:
+            renderable = [layer for layer in layers if hasattr(layer, "matte_mode")]
+            if len(renderable) != len(layers):
+                if not renderable:
+                    return []
+                print(
+                    f"    python-lottie [{src.name}]: ignoring "
+                    f"{len(layers) - len(renderable)} unsupported layer(s)"
+                )
+                animation.layers = renderable
+        start = float(getattr(animation, "in_point", 0.0))
+        end = float(getattr(animation, "out_point", start))
+        if end <= start:
+            return []
         positions = _frame_positions(config.FRAME_COUNT)
         results: list[tuple[float, Path]] = []
         for i, pos in enumerate(positions):
-            fidx = max(0, min(int(pos * n), n - 1))
             out = out_dir / f"frame_{i:03d}.png"
-            buf = anim.lottie_animation_render(fidx, w, h)
-            img = Image.frombuffer("RGBA", (w, h), buf, "raw", "RGBA", 0, 1)
-            _composite(img).save(out)
-            results.append((pos, out))
+            frame = start + pos * (end - start)
+            export_png(animation, str(out), frame=frame)
+            if out.exists() and out.stat().st_size > 0 and _valid_image(out):
+                results.append((pos, out))
         return results
     except Exception as exc:
-        print(f"    rlottie [{Path(row['local_path']).name}]: {exc}")
-        return None
-
-
-def _extract_tgs_lottie_cli(row: sqlite3.Row) -> list[tuple[float, Path]] | None:
-    cli = shutil.which("lottie_convert.py") or shutil.which("lottie_convert")
-    if not cli:
-        return None
-
-    src = Path(row["local_path"])
-    out = _preview_dir(row["id"]) / "frame_000.png"  # consistent with frame_index=0
-    try:
-        subprocess.run(
-            [cli, str(src), str(out), "--frame", "0"],
-            capture_output=True, timeout=30, check=True,
-        )
-        return [(0.5, out)]
-    except subprocess.CalledProcessError as exc:
-        stderr = (exc.stderr or b"").decode(errors="replace").strip()
-        if stderr:
-            print(f"    lottie_convert [{src.name}]: {stderr[:200]}")
-        return None
-    except Exception as exc:
-        print(f"    lottie_convert [{src.name}]: {exc}")
-        return None
+        print(f"    python-lottie [{src.name}]: {exc}")
+        return []
 
 
 def _extract_tgs(row: sqlite3.Row) -> list[tuple[float, Path]]:
-    frames = _extract_tgs_rlottie(row)
-    if frames:
-        return frames
-    frames = _extract_tgs_lottie_cli(row)
-    if frames:
-        return frames
-    return []
+    return _extract_tgs_lottie(row)
 
 
 # ---------------------------------------------------------------------------
@@ -267,9 +337,9 @@ def extract_previews(row: sqlite3.Row, ffmpeg: str) -> None:
             db.mark_preview_failed(media_id, "no frames extracted")
             return
 
-        # Remove stale frames (handles FRAME_COUNT decrease: old frame rows
-        # with higher indexes would otherwise persist and pollute search).
-        db.delete_frames_for_media(media_id)
+        # Regenerating a preview must not cascade-delete old model vectors.
+        # The explicit FRAME_COUNT reindex path already clears incompatible rows.
+        db.delete_frames_outside_count(media_id, len(frames))
 
         for idx, (pos, path) in enumerate(frames):
             w, h = _img_size(path)

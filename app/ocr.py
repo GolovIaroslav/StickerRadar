@@ -20,6 +20,8 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.errors import ModelNotInstalled
+
 # ── Normalize ────────────────────────────────────────────────────────────────
 
 _YO = str.maketrans("ёЁ", "еЕ")
@@ -60,8 +62,29 @@ def backend_install_hint() -> str:
     if backend == "rapidocr":
         return "uv add rapidocr-onnxruntime"
     if backend == "glm-ocr":
-        return "Install llama.cpp and ensure `llama-cli` is in PATH"
+        return "Install a local GLM-OCR GGUF or configure local PP-OCRv5 in OCR_SHADOW_*"
+    if backend == "ppocrv5-eslav":
+        return "Configure OCR_SHADOW_PYTHON and OCR_SHADOW_{DET,REC}_DIR"
     return "uv add easyocr"
+
+
+def _glm_model_path() -> Path | None:
+    """Resolve a local GGUF; a llama-cli binary alone is not an OCR model."""
+    from app import config
+    from app.model_artifacts import resolve_local_path
+
+    if config.OCR_MODEL_PATH:
+        candidate = Path(config.OCR_MODEL_PATH).expanduser()
+        if not candidate.is_absolute():
+            candidate = config.ENV_FILE.parent / candidate
+        return candidate if candidate.is_file() else None
+    candidate = resolve_local_path(config.OCR_LLM_REPO)
+    if candidate is None:
+        return None
+    if candidate.is_file():
+        return candidate
+    ggufs = list(candidate.glob("*.gguf")) if candidate.is_dir() else []
+    return ggufs[0] if len(ggufs) == 1 else None
 
 
 def is_backend_available(backend: str) -> bool:
@@ -83,7 +106,11 @@ def is_backend_available(backend: str) -> bool:
         except ImportError:
             return False
     if backend == "glm-ocr":
-        return shutil.which("llama-cli") is not None
+        return shutil.which("llama-cli") is not None and _glm_model_path() is not None
+    if backend == "ppocrv5-eslav":
+        from app.shadow_ocr import is_ppocr_available
+
+        return is_ppocr_available()
     return False
 
 
@@ -97,6 +124,8 @@ def effective_backend_name() -> str | None:
         fallback = config.OCR_FALLBACK_BACKEND.lower()
         if fallback != primary and is_backend_available(fallback):
             return fallback
+    if primary == "glm-ocr" and is_backend_available("ppocrv5-eslav"):
+        return "ppocrv5-eslav"
     return None
 
 
@@ -109,6 +138,8 @@ def current_provenance(backend: str | None = None) -> tuple[str, str | None, str
     from app import config
 
     chosen = (backend or effective_backend_name() or config.OCR_BACKEND).lower()
+    if chosen == "ppocrv5-eslav":
+        return chosen, "PaddlePaddle/eslav_PP-OCRv5_mobile_rec", "ppocrv5-v1"
     model_ref = config.OCR_LLM_REPO if chosen == "glm-ocr" else None
     return chosen, model_ref, OCR_PIPELINE_VERSION
 
@@ -245,11 +276,11 @@ def _ocr_glm(paths: list[Path]) -> list[tuple[str, str, float]]:
 
     prompt = "OCR"
     out: list[tuple[str, str, float]] = []
-    repo = config.OCR_LLM_REPO
-    from app.model_artifacts import resolve_local_path
-    model_path = config.OCR_MODEL_PATH or str(resolve_local_path(repo) or "")
-    if not model_path:
-        return [("", "", 0.0) for _ in paths]
+    model = _glm_model_path()
+    if model is None:
+        raise ModelNotInstalled(
+            "GLM-OCR GGUF is not installed locally. Set OCR_MODEL_PATH to its actual file."
+        )
     for path in paths:
         cleanup_path: Path | None = None
         try:
@@ -258,7 +289,7 @@ def _ocr_glm(paths: list[Path]) -> list[tuple[str, str, float]]:
                 [
                     "llama-cli",
                     "--model",
-                    model_path,
+                    str(model),
                     "--image",
                     str(prepared_path),
                     "--prompt",
@@ -373,6 +404,15 @@ def _ocr_backend(backend: str, paths: list[Path]) -> list[tuple[str, str, float]
         return _ocr_rapidocr(paths)
     if backend == "glm-ocr":
         return _ocr_glm_with_prefilter(paths)
+    if backend == "ppocrv5-eslav":
+        from app.shadow_ocr import run_ppocr_worker
+
+        return [
+            (result.text, normalize_text(result.text),
+             sum(result.scores) / len(result.scores) if result.scores else 0.0)
+            if not result.error else ("", "", 0.0)
+            for result in run_ppocr_worker(paths)
+        ]
     return _ocr_easyocr(paths)
 
 
