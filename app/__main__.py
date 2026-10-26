@@ -236,15 +236,20 @@ def cmd_sync(args: argparse.Namespace) -> None:
 
     if getattr(args, "reindex", False):
         n = db.force_reindex()
+        db.set_app_state("frame_count", str(config.FRAME_COUNT))
         print(f"Reindex: reset {n} items to re-preview and re-embed.")
 
     if getattr(args, "reocr", False):
         n_ocr = db.force_reocr()
         n_preview = db.force_reindex()
+        db.set_app_state("frame_count", str(config.FRAME_COUNT))
         print(f"Re-OCR reset: cleared OCR state for {n_ocr} previewed items.")
         print(f"Re-OCR prep: reset {n_preview} items to re-preview and re-embed.")
 
-    run_preview_stage = run_all or getattr(args, "preview", False) or getattr(args, "reocr", False)
+    run_preview_stage = (
+        run_all or getattr(args, "preview", False)
+        or getattr(args, "reocr", False) or getattr(args, "embed", False)
+    )
     run_ocr_stage = (run_all and config.OCR_ENABLED) or getattr(args, "ocr", False) or getattr(args, "reocr", False)
     run_embed_stage = run_all or getattr(args, "embed", False) or getattr(args, "reocr", False)
     run_ocr_text_embed_stage = run_all or getattr(args, "ocr_text_embed", False)
@@ -259,6 +264,10 @@ def cmd_sync(args: argparse.Namespace) -> None:
     )
 
     try:
+        if run_all:
+            retried = db.requeue_failed_pipeline_items()
+            if any(retried.values()):
+                print(f"Retrying failed pipeline stages: {retried}")
         if run_all or getattr(args, "metadata", False):
             asyncio.run(_run_metadata_sync(limit))
         if run_all or getattr(args, "download", False):
@@ -266,8 +275,8 @@ def cmd_sync(args: argparse.Namespace) -> None:
 
         # Model-aware: flag downloaded items that lack embeddings for the active
         # model so a plain `sync` re-does only what's needed after a model change.
-        if run_all:
-            flagged = db.mark_items_for_model(config.MODEL_NAME)
+        if run_embed_stage and not getattr(args, "reocr", False):
+            flagged = db.mark_items_for_model(config.MODEL_NAME, limit=limit)
             if flagged:
                 print(f"{flagged} item(s) need embeddings for model '{config.MODEL_NAME}'.")
 
@@ -314,11 +323,13 @@ def cmd_status(args: argparse.Namespace) -> None:
     db.get_conn()
     profile = getattr(args, "profile", None) or _read_active_profile()
     counts = db.get_status_counts()
+    model_indexed, model_total = db.model_index_progress(config.MODEL_NAME)
     print(f"\nProfile    : {profile}")
     print(f"Total      : {counts['total']}")
     print(f"Downloaded : {counts['downloaded']}")
     print(f"Previewed  : {counts['previewed']}")
     print(f"Embedded   : {counts['embedded']}")
+    print(f"Model index: {model_indexed}/{model_total} media for {config.MODEL_NAME}")
     print(f"Failed     : {counts['failed']}\n")
     db.close()
 
@@ -621,6 +632,16 @@ def cmd_ocr_shadow(args: argparse.Namespace) -> None:
         raise SystemExit(str(exc)) from exc
 
 
+def cmd_ocr_repair(args: argparse.Namespace) -> None:
+    from app.errors import ModelNotInstalled
+    from app.ocr_repair import repair_empty_ocr
+
+    try:
+        repair_empty_ocr(limit=args.limit, apply=args.apply)
+    except ModelNotInstalled as exc:
+        raise SystemExit(str(exc)) from exc
+
+
 def cmd_retrieval_benchmark(args: argparse.Namespace) -> None:
     from app.retrieval_benchmark import run_benchmark
     import json
@@ -710,7 +731,12 @@ def main() -> None:
     q = model_sub.add_parser("describe", help="Show size, source, license, and destination")
     q.add_argument("artifact_id")
     q = model_sub.add_parser("install", help="Explicitly download one artifact")
-    q.add_argument("--id", dest="artifact_id", required=True)
+    q.add_argument(
+        "--id",
+        dest="artifact_id",
+        required=True,
+        help="Artifact id or embedding MODEL_NAME from .env",
+    )
     q.add_argument("--path", default=None, help="Destination directory (default: MODEL_ROOT/<artifact-id>)")
     q.add_argument(
         "--yes",
@@ -738,6 +764,13 @@ def main() -> None:
                    help="Total items: corpus cases first, then a seeded empty-text sample (default: 40)")
     p.add_argument("--only-empty", action="store_true",
                    help="Skip corpus cases and sample only stickers whose current OCR text is empty")
+
+    # ocr-repair: direct PP-OCR rescue without dropping image embeddings
+    p = sub.add_parser("ocr-repair", help="Check empty OCR captions with local PP-OCRv5 (read-only by default)")
+    p.add_argument("--limit", type=int, default=40, metavar="N",
+                   help="Process up to N empty-caption media items (default: 40)")
+    p.add_argument("--apply", action="store_true",
+                   help="Save only confident new OCR text; dry-run when omitted")
 
     # retrieval-benchmark
     p = sub.add_parser("retrieval-benchmark", help="Benchmark retrieval quality for one embedding model on real stickers")
@@ -783,6 +816,7 @@ def main() -> None:
         "ocr-models": cmd_ocr_models,
         "ocr-benchmark": cmd_ocr_benchmark,
         "ocr-shadow": cmd_ocr_shadow,
+        "ocr-repair": cmd_ocr_repair,
         "retrieval-benchmark": cmd_retrieval_benchmark,
         "session": cmd_session,
         "search": cmd_search,

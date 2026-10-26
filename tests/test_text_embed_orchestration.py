@@ -16,6 +16,7 @@ def _stub_sync_dependencies(monkeypatch):
     monkeypatch.setattr(config, "TEXT_EMBED_ENABLED", True)
     monkeypatch.setattr(db, "get_conn", lambda: None)
     monkeypatch.setattr(db, "close", lambda: None)
+    monkeypatch.setattr(db, "set_app_state", lambda _key, _value: None)
     monkeypatch.setattr(scanner, "_run_metadata_sync", lambda _limit: None)
     monkeypatch.setattr(scanner, "_run_download", lambda _limit: None)
     monkeypatch.setattr(scanner, "_run_preview", lambda _limit: None)
