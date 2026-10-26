@@ -206,6 +206,8 @@ async def test_aiogram_dispatch_routes_gif_sticker_and_plain_text(monkeypatch):
 
     from app import bot, config
 
+    # This unit test must not require the owner's private .env file.
+    monkeypatch.setattr(config, "OWNER_USER_ID", 987654321)
     routed = []
 
     async def fake_run(_message, _bot, query):
