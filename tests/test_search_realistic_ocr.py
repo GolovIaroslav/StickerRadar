@@ -73,3 +73,18 @@ def test_fts_query_excludes_russian_function_words():
     from app.search import _fts_query_str
 
     assert _fts_query_str("не ругайся матом") == '"ругайся"* OR "матом"*'
+
+
+def test_english_function_words_cannot_activate_ocr_fuzzy_ranking():
+    from app.search import _fts_query_str, ocr_text_match_score
+
+    assert ocr_text_match_score(
+        "this Friday sucks", "this person has an issue"
+    ) == 0.0
+    assert ocr_text_match_score(
+        "a sleepy fox just woke up", "I just wanna die"
+    ) == 0.0
+    assert _fts_query_str("this Friday sucks", operator="AND") == (
+        '"Friday"* AND "sucks"*'
+    )
+    assert _fts_query_str("a an in the") is None

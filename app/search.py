@@ -12,6 +12,7 @@ If lexical legs return no results the search falls back to semantic legs only.
 """
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -61,6 +62,8 @@ class _EmbedCache:
     text_media_ids: list[int]
     text_vecs: np.ndarray
     meta: dict[int, Any]
+    db_changes: int = -1
+    db_version: int = -1
 
 
 _cache: dict[str, _EmbedCache] = {}
@@ -76,20 +79,25 @@ def invalidate_cache() -> None:
 
 
 def _load(model_name: str) -> _EmbedCache:
+    conn = db.get_conn()
+    # Counts alone miss re-embedded vectors and edited metadata. total_changes
+    # tracks this connection; data_version tracks commits from other connections.
+    db_changes = conn.total_changes
+    db_version = conn.execute("PRAGMA data_version").fetchone()[0]
     count = db.count_embeddings_for_model(model_name)
     count_text = db.count_text_embeddings_for_model(model_name)
     cached = _cache.get(model_name)
-    if cached is not None and cached.count == count and cached.text_count == count_text:
+    if (cached is not None and cached.count == count and cached.text_count == count_text
+            and cached.db_changes == db_changes and cached.db_version == db_version):
         return cached
 
-    conn = db.get_conn()
     rows = conn.execute(
         """
         SELECT mi.id AS media_id, fe.vector, fe.dim,
                mi.tg_document_id, mi.media_kind, mi.sticker_format,
                mi.local_path, mi.bot_file_id, mi.bot_send_method, mi.bot_cache_status,
                mi.set_short_name, mi.set_title, mi.emoji,
-               mi.is_favorite, mi.is_recent, mi.ocr_text
+               mi.is_installed, mi.is_saved_gif, mi.is_favorite, mi.is_recent, mi.ocr_text
         FROM frame_embeddings fe
         JOIN media_frames mf ON mf.id = fe.frame_id
         JOIN media_items mi  ON mi.id = mf.media_id
@@ -121,6 +129,8 @@ def _load(model_name: str) -> _EmbedCache:
             text_media_ids=[],
             text_vecs=np.empty((0, 0), dtype=np.float32),
             meta={},
+            db_changes=db_changes,
+            db_version=db_version,
         )
         _cache[model_name] = entry
         return entry
@@ -157,7 +167,8 @@ def _load(model_name: str) -> _EmbedCache:
                 """
                 SELECT id AS media_id, tg_document_id, media_kind, sticker_format,
                        local_path, bot_file_id, bot_send_method, bot_cache_status,
-                       set_short_name, set_title, emoji, is_favorite, is_recent, ocr_text
+                       set_short_name, set_title, emoji,
+                       is_installed, is_saved_gif, is_favorite, is_recent, ocr_text
                 FROM media_items
                 WHERE id IN (%s)
                 """ % ",".join("?" for _ in text_media_ids),
@@ -173,6 +184,8 @@ def _load(model_name: str) -> _EmbedCache:
         text_media_ids=text_media_ids,
         text_vecs=text_vecs,
         meta=meta,
+        db_changes=db_changes,
+        db_version=db_version,
     )
     _cache[model_name] = entry
     return entry
@@ -203,6 +216,37 @@ _OCR_STATE_SYNONYMS = {
 }
 
 
+def _ocr_phrase_bonus(query: str, caption: str) -> float:
+    """Prioritize a literal OCR phrase before broader fuzzy/semantic matches."""
+    if not caption:
+        return 0.0
+    phrase = " ".join(_ocr_normalize(query).split())
+    if len(phrase) < 12 or len(phrase.split()) < 2:
+        return 0.0
+    text = " ".join(_ocr_normalize(caption).split())
+    if phrase == text:
+        return 1.0
+    if f" {phrase} " in f" {text} ":
+        return 0.4
+    return 0.0
+
+
+def _ocr_caption(row: Any) -> str:
+    if row is None:
+        return ""
+    try:
+        return row["ocr_text"] or ""
+    except (KeyError, IndexError):
+        return ""
+
+
+def _is_current_media(row: Any) -> bool:
+    """Only sources still present in Telegram after the latest metadata sync."""
+    if row["media_kind"] == "gif":
+        return bool(row["is_saved_gif"])
+    return bool(row["is_installed"] or row["is_favorite"] or row["is_recent"])
+
+
 def _ocr_token_key(token: str) -> str:
     key = token.lower().translate(_OCR_LOOKALIKE)
     return _OCR_STATE_SYNONYMS.get(key, key)
@@ -218,6 +262,20 @@ _OCR_STOPWORDS = {
     "под", "с", "себя", "со", "та", "те", "тебе", "то", "тот", "ты", "у", "эта",
     "это", "эту", "черт", "что", "я",
 }
+# English function words were previously treated as meaningful OCR evidence:
+# "this Friday sucks" matched unrelated stickers containing only "this".
+# Normalize these through the same Latin/Cyrillic OCR-lookalike mapping.
+_ENGLISH_FUNCTION_WORDS = (
+    "a", "an", "and", "are", "as", "at", "be", "been", "but", "by",
+    "did", "do", "does", "for", "from", "had", "has", "have", "he",
+    "her", "him", "his", "how", "i", "if", "in", "into", "is", "it",
+    "its", "just", "me", "my", "of", "on", "or", "our", "she", "so",
+    "than", "that", "the", "their", "them", "there", "these", "they",
+    "this", "those", "to", "up", "us", "was", "we", "were", "what",
+    "when", "where", "which", "while", "who", "why", "will", "with",
+    "would", "you", "your",
+)
+_OCR_STOPWORDS.update(_ocr_token_key(word) for word in _ENGLISH_FUNCTION_WORDS)
 
 
 def _ocr_tokens(text: str) -> list[str]:
@@ -382,12 +440,200 @@ def _semantic_only_should_return_empty(
     return False
 
 
-def search(query: str, top_k: int | None = None) -> list[SearchResult]:
+def _result_from_row(row: Any, media_id: int, score: float) -> SearchResult:
+    return SearchResult(
+        media_id=media_id, tg_document_id=row["tg_document_id"],
+        media_kind=row["media_kind"], sticker_format=row["sticker_format"],
+        local_path=row["local_path"], bot_file_id=row["bot_file_id"],
+        bot_send_method=row["bot_send_method"],
+        bot_cache_status=row["bot_cache_status"],
+        set_short_name=row["set_short_name"], set_title=row["set_title"],
+        emoji=row["emoji"], is_favorite=bool(row["is_favorite"]),
+        is_recent=bool(row["is_recent"]), score=score,
+    )
+
+
+def search_lexical(
+    query: str, top_k: int | None = None, *, media_kind: str | None = None,
+    active_only: bool = False,
+) -> list[SearchResult]:
+    """Search OCR and pack text without initializing an image model.
+
+    This is the degraded path for missing/OOM embedding models. It uses the
+    existing on-disk FTS indexes and bounded fuzzy OCR scoring.
+    """
+    if media_kind not in (None, "sticker", "gif"):
+        raise ValueError(f"Unsupported media_kind: {media_kind!r}")
     if top_k is None:
         top_k = config.TOP_K
+    if top_k <= 0 or not _fts_query_str(query):
+        return []
 
-    embedder = _get_embedder()
-    query_vec = embedder.embed_text(query)
+    rows = db.get_conn().execute(
+        """SELECT id, tg_document_id, media_kind, sticker_format, local_path,
+                  bot_file_id, bot_send_method, bot_cache_status,
+                  set_short_name, set_title, emoji, is_installed, is_saved_gif,
+                  is_favorite, is_recent, ocr_text
+           FROM media_items
+           WHERE download_status='ok' OR bot_file_id IS NOT NULL"""
+    ).fetchall()
+    metadata = {
+        row["id"]: row for row in rows
+        if media_kind is None or row["media_kind"] == media_kind
+        if not active_only or _is_current_media(row)
+    }
+    eligible = set(metadata)
+    if not eligible:
+        return []
+
+    ocr_and = _ocr_fts_ranked_ids(query, eligible, operator="AND")
+    meta_and = _fts_ranked_ids(query, eligible, operator="AND")
+    exact_ocr = set(ocr_and)
+    exact_meta = set(meta_and)
+    ocr_or = [mid for mid in _ocr_fts_ranked_ids(query, eligible) if mid not in exact_ocr]
+    meta_or = [mid for mid in _fts_ranked_ids(query, eligible) if mid not in exact_meta]
+    scores = _rrf_fuse_weighted([
+        (ocr_and, 2.0), (meta_and, 1.5), (ocr_or, 0.25), (meta_or, 0.15),
+    ])
+
+    # Do not run O(all OCR text) fuzzy comparisons for ordinary FTS hits.
+    # Fuzzy is a tie-breaker among lexical candidates; a full scan is only
+    # justified when FTS returned no documents at all.
+    fuzzy_ids = scores if scores else metadata
+    for mid in fuzzy_ids:
+        row = metadata[mid]
+        text = row["ocr_text"] or ""
+        if text:
+            fuzzy = ocr_text_match_score(query, text)
+            if fuzzy >= 0.55:
+                scores[mid] = scores.get(mid, 0.0) + 0.008 * fuzzy
+
+    # Only if normal FTS/fuzzy search found nothing: rescue common two-letter
+    # OCR/typing errors in long words. Never let this weaker signal outrank
+    # a real lexical hit.
+    if not scores:
+        from difflib import SequenceMatcher
+
+        query_tokens = [_ocr_stem(t) for t in _ocr_tokens(query) if len(t) >= 6]
+        if query_tokens:
+            for mid, row in metadata.items():
+                text_tokens = [_ocr_stem(t) for t in _ocr_tokens(row["ocr_text"] or "") if len(t) >= 6]
+                if not text_tokens:
+                    continue
+                quality = max(
+                    (SequenceMatcher(None, q, t).ratio()
+                     for q in query_tokens for t in text_tokens
+                     if min(len(q), len(t)) >= 6),
+                    default=0.0,
+                )
+                if quality >= 0.70:
+                    scores[mid] = 0.001 * quality
+
+    results: list[SearchResult] = []
+    pack_count: dict[str, int] = {}
+    for mid in sorted(
+        scores,
+        key=lambda item: (
+            _ocr_phrase_bonus(query, _ocr_caption(metadata[item])),
+            scores[item],
+        ),
+        reverse=True,
+    ):
+        row = metadata[mid]
+        key = row["set_short_name"] or f"__single_{mid}"
+        if pack_count.get(key, 0) >= 3:
+            continue
+        pack_count[key] = pack_count.get(key, 0) + 1
+        results.append(_result_from_row(row, mid, scores[mid]))
+        if len(results) >= top_k:
+            break
+    return results
+
+
+def _search_without_image_model(
+    query: str, top_k: int, *, media_kind: str | None = None,
+    active_only: bool = False,
+) -> list[SearchResult]:
+    """Use independent Qwen text vectors if present, then OCR-only FTS."""
+    if not config.TEXT_EMBED_ENABLED:
+        return search_lexical(query, top_k, media_kind=media_kind, active_only=active_only)
+    try:
+        text_embedder = _get_text_embedder()
+        text_cache = _load(text_embedder.model_id())
+        if not text_cache.text_media_ids:
+            return search_lexical(query, top_k, media_kind=media_kind, active_only=active_only)
+        query_vec = text_embedder.embed_text(query, is_query=True)
+        if text_cache.text_vecs.shape[1] != len(query_vec):
+            raise EmbedError("Text embedding dimension differs from indexed vectors")
+        similarities = text_cache.text_vecs @ query_vec
+    except (EmbedError, ModelNotInstalled, RuntimeError, ImportError, OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning("Text embedding unavailable; using FTS: %s", exc)
+        return search_lexical(query, top_k, media_kind=media_kind, active_only=active_only)
+    ranked_scores = [
+        (media_id, float(score))
+        for media_id, score in zip(text_cache.text_media_ids, similarities)
+        if media_kind is None or (
+            media_id in text_cache.meta
+            and text_cache.meta[media_id]["media_kind"] == media_kind
+        )
+        if not active_only or (
+            media_id in text_cache.meta
+            and _is_current_media(text_cache.meta[media_id])
+        )
+    ]
+    if not ranked_scores or max(score for _, score in ranked_scores) < 0.35:
+        return search_lexical(query, top_k, media_kind=media_kind, active_only=active_only)
+
+    ranked = [mid for mid, _ in sorted(ranked_scores, key=lambda pair: pair[1], reverse=True)]
+    eligible = set(ranked)
+    # Only precise AND lexical evidence boosts Qwen. Weak OR/fuzzy legs
+    # distort cross-language paraphrases and are reserved for the FTS fallback.
+    ocr_exact = _ocr_fts_ranked_ids(query, eligible, operator="AND")
+    pack_exact = _fts_ranked_ids(query, eligible, operator="AND")
+    scores = _rrf_fuse_weighted([
+        (ranked, 1.0), (ocr_exact, 0.4), (pack_exact, 0.1),
+    ])
+
+    results: list[SearchResult] = []
+    pack_count: dict[str, int] = {}
+    for mid in sorted(
+        scores,
+        key=lambda item: (
+            _ocr_phrase_bonus(query, _ocr_caption(text_cache.meta.get(item))),
+            scores[item],
+        ),
+        reverse=True,
+    ):
+        row = text_cache.meta.get(mid)
+        if row is None:
+            continue
+        key = row["set_short_name"] or f"__single_{mid}"
+        if pack_count.get(key, 0) >= 3:
+            continue
+        pack_count[key] = pack_count.get(key, 0) + 1
+        results.append(_result_from_row(row, mid, scores[mid]))
+        if len(results) >= top_k:
+            break
+    return results
+
+
+def search(
+    query: str, top_k: int | None = None, *, media_kind: str | None = None,
+    active_only: bool = False,
+) -> list[SearchResult]:
+    if media_kind not in (None, "sticker", "gif"):
+        raise ValueError(f"Unsupported media_kind: {media_kind!r}")
+    if top_k is None:
+        top_k = config.TOP_K
+    if not query.strip() or top_k <= 0:
+        return []
+
+    try:
+        embedder = _get_embedder()
+        query_vec = embedder.embed_text(query)
+    except (EmbedError, ModelNotInstalled, RuntimeError, ImportError, OSError) as exc:
+        logging.getLogger(__name__).warning("Image embedding unavailable; using text-only search: %s", exc)
+        return _search_without_image_model(query, top_k, media_kind=media_kind, active_only=active_only)
 
     image_cache = _load(embedder.model_name)
     text_cache = image_cache
@@ -406,18 +652,26 @@ def search(query: str, top_k: int | None = None) -> list[SearchResult]:
                     text_query_vec = dedicated_query
                     text_cache = dedicated_cache
                     dedicated_text_active = True
-        except (EmbedError, ModelNotInstalled):
-            # The dedicated branch is opt-in and must not make the existing
-            # SigLIP2 search unavailable when its local server is down.
-            pass
+        except (EmbedError, ModelNotInstalled, RuntimeError, ImportError, OSError) as exc:
+            # The optional text branch must not break image search when its
+            # local server cannot start or exits unexpectedly.
+            logging.getLogger(__name__).warning(
+                "Text embedding unavailable; using image search: %s", exc
+            )
 
     if not image_cache.media_ids and not text_cache.text_media_ids:
-        return []
+        return _search_without_image_model(query, top_k, media_kind=media_kind, active_only=active_only)
 
+    metadata = dict(image_cache.meta)
+    metadata.update(text_cache.meta)
     image_best: dict[int, float] = {}
     if image_cache.media_ids:
         image_scores = image_cache.vecs @ query_vec
         for media_id, score in zip(image_cache.media_ids, image_scores.tolist()):
+            if media_kind is not None and metadata[media_id]["media_kind"] != media_kind:
+                continue
+            if active_only and not _is_current_media(metadata[media_id]):
+                continue
             if media_id not in image_best or score > image_best[media_id]:
                 image_best[media_id] = score
 
@@ -425,14 +679,16 @@ def search(query: str, top_k: int | None = None) -> list[SearchResult]:
     if text_cache.text_media_ids:
         text_scores = text_cache.text_vecs @ text_query_vec
         for media_id, score in zip(text_cache.text_media_ids, text_scores.tolist()):
+            if media_kind is not None and metadata[media_id]["media_kind"] != media_kind:
+                continue
+            if active_only and not _is_current_media(metadata[media_id]):
+                continue
             if media_id not in text_best or score > text_best[media_id]:
                 text_best[media_id] = score
 
     candidate_ids = set(image_best) | set(text_best)
     if not candidate_ids:
-        return []
-    metadata = dict(image_cache.meta)
-    metadata.update(text_cache.meta)
+        return search_lexical(query, top_k, media_kind=media_kind, active_only=active_only) if media_kind else []
 
     vec_ranked = sorted(image_best, key=lambda mid: image_best[mid], reverse=True)
     ocr_sem_ranked = sorted(text_best, key=lambda mid: text_best[mid], reverse=True)
@@ -600,7 +856,57 @@ def search(query: str, top_k: int | None = None) -> list[SearchResult]:
             )
         )
 
-    results.sort(key=lambda r: r.score, reverse=True)
+    # A clearly separated visual winner should not vanish merely because
+    # Qwen interprets noisy OCR text differently. This conservative margin
+    # applies only to EmbeddingGemma 2 (other model cosine scales differ).
+    # Literal OCR phrase matches still take precedence.
+    strong_visual_winner: int | None = None
+    if (
+        dedicated_text_active
+        and embedder.model_name == "google/embeddinggemma-2-gguf"
+        and len(_ocr_tokens(query)) >= 3
+        and len(vec_ranked) >= 2
+    ):
+        first, second = vec_ranked[:2]
+        if image_best[first] >= 0.75 and image_best[first] - image_best[second] >= 0.035:
+            strong_visual_winner = first
+
+    # GIF-only visual descriptions are better ranked within the GIF image
+    # space than by unrelated OCR-text semantics. Precise FTS evidence and
+    # literal OCR phrases retain their priority.
+    gif_visual_first = (
+        media_kind == "gif"
+        and embedder.model_name == "google/embeddinggemma-2-gguf"
+        and len(_ocr_tokens(query)) >= 3
+        and bool(image_best)
+        and not ocr_ranked
+        and not fts_ranked
+    )
+    # The dedicated OCR-text branch can rank unrelated captions above a good
+    # visual media match, even when its best cosine is weak. In searches that
+    # include stickers, preserve image order when the image signal is strong and
+    # neither precise text evidence nor a confident text match is present.
+    sticker_visual_first = (
+        media_kind in (None, "sticker")
+        and embedder.model_name == "google/embeddinggemma-2-gguf"
+        and dedicated_text_active
+        and len(_ocr_tokens(query)) >= 3
+        and bool(image_best)
+        and bool(text_best)
+        and max(image_best.values()) >= 0.70
+        and max(text_best.values()) < 0.55
+        and not ocr_ranked
+        and not fts_ranked
+    )
+    results.sort(
+        key=lambda r: (
+            _ocr_phrase_bonus(query, _ocr_caption(metadata[r.media_id])),
+            r.media_id == strong_visual_winner,
+            image_best.get(r.media_id, -1.0) if (gif_visual_first or sticker_visual_first) else r.score,
+            r.score,
+        ),
+        reverse=True,
+    )
 
     set_count: dict[str, int] = {}
     deduped: list[SearchResult] = []
