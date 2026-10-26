@@ -611,6 +611,8 @@ def cmd_ocr_benchmark(args: argparse.Namespace) -> None:
         seed=args.seed,
         use_gpu=not getattr(args, "cpu", False) and args.backend in {"easyocr", "glm-ocr"},
         llm_repo=args.llm_repo,
+        labels_path=getattr(args, "labels", None),
+        agreement_with_indexed_ocr=getattr(args, "agreement_with_indexed_ocr", False),
     )
     import json
 
@@ -759,7 +761,11 @@ def main() -> None:
 
     # ocr-benchmark
     p = sub.add_parser("ocr-benchmark", help="Benchmark one OCR backend on real StickerRadar stickers")
-    p.add_argument("--backend", required=True, choices=["easyocr", "rapidocr", "glm-ocr"])
+    p.add_argument("--backend", required=True, choices=["easyocr", "rapidocr", "glm-ocr", "ppocrv5-eslav"])
+    reference = p.add_mutually_exclusive_group(required=True)
+    reference.add_argument("--labels", type=Path, help="Private visually labeled JSON corpus")
+    reference.add_argument("--agreement-with-indexed-ocr", action="store_true",
+                           help="Measure agreement with old OCR, not accuracy")
     p.add_argument("--limit", type=int, default=20, metavar="N", help="Number of sticker files to sample")
     p.add_argument("--seed", type=int, default=42, metavar="N", help="Sampling seed for reproducible runs")
     p.add_argument("--cpu", action="store_true", help="Force CPU mode where supported")
@@ -804,6 +810,11 @@ def main() -> None:
     sub.add_parser("run", help="Start the Telegram bot")
 
     args = parser.parse_args()
+    if args.command == "ocr-benchmark":
+        if args.labels is not None and not args.labels.is_file():
+            parser.error(f"OCR reference labels not found: {args.labels}")
+        if args.limit < 1:
+            parser.error("--limit must be positive")
     if args.command == "sync" and args.reocr_include_manual and not args.reocr:
         parser.error("--reocr-include-manual requires --reocr")
 
