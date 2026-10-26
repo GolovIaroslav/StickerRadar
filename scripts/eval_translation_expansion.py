@@ -91,12 +91,18 @@ def summarize(cases: list[dict], names: tuple[str, ...]) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("db-snapshot", "corpus", "translations", "reference", "output"):
+    for flag in ("db-snapshot", "corpus", "translations", "output"):
         parser.add_argument("--" + flag, type=Path, required=True)
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--media-kind", choices=("sticker", "gif"), default="sticker")
+    parser.add_argument("--active-only", action="store_true")
     args = parser.parse_args()
     paths = [args.db_snapshot.resolve(), args.corpus.resolve(),
-             args.translations.resolve(), args.reference.resolve()]
-    snapshot, corpus_file, translations_file, reference_file = paths
+             args.translations.resolve()]
+    snapshot, corpus_file, translations_file = paths
+    reference_file = args.reference.resolve() if args.reference else None
+    if reference_file is not None:
+        paths.append(reference_file)
     output = args.output.resolve()
     if any(not p.is_file() for p in paths):
         parser.error("Snapshot, corpus, translations, reference must exist")
@@ -108,18 +114,38 @@ def main() -> int:
         if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             parser.error("Snapshot failed integrity check")
         media_count = conn.execute("SELECT count(*) FROM media_items").fetchone()[0]
+        active_ids = None
+        if args.active_only:
+            filter_sql = ("is_saved_gif=1" if args.media_kind == "gif"
+                          else "(is_installed=1 OR is_favorite=1 OR is_recent=1)")
+            active_ids = {
+                row[0] for row in conn.execute(
+                    "SELECT id FROM media_items WHERE media_kind=? AND " + filter_sql,
+                    (args.media_kind,),
+                )
+            }
 
     corpus = json.loads(corpus_file.read_text(encoding="utf-8"))
     translations = json.loads(translations_file.read_text(encoding="utf-8"))
     translated_rows = translations["rows"]
-    if len(corpus) != 20 or len(translated_rows) != len(corpus):
-        parser.error("Unexpected frozen evaluation input size")
+    if not corpus or len(translated_rows) != len(corpus):
+        parser.error("Empty or mismatched evaluation input size")
+    if len({row["id"] for row in corpus}) != len(corpus):
+        parser.error("Duplicate labeled IDs")
     if [(c["id"], c["en"]) for c in corpus] != [
         (t["id"], t["en_query"]) for t in translated_rows
     ]:
         parser.error("Translation corpus identity/order mismatch")
     if not all(t["ru_translation"].strip() for t in translated_rows):
         parser.error("Empty translated query")
+    original_count = len(corpus)
+    if active_ids is not None:
+        retained = [(row, trans) for row, trans in zip(corpus, translated_rows)
+                    if row["id"] in active_ids]
+        if not retained:
+            parser.error("No currently active labeled media")
+        corpus = [pair[0] for pair in retained]
+        translated_rows = [pair[1] for pair in retained]
 
     from app import config, db, search
     from app.embeddings import get_shared_embedder, unload_shared_embedder
@@ -140,9 +166,11 @@ def main() -> int:
             query = case["en"]
             translated_query = translation["ru_translation"]
             begin = time.perf_counter()
-            original = search.search(query, top_k=100, media_kind="sticker", active_only=False)
+            original = search.search(query, top_k=100, media_kind=args.media_kind,
+                                     active_only=args.active_only)
             translated = search.search(
-                translated_query, top_k=100, media_kind="sticker", active_only=False
+                translated_query, top_k=100, media_kind=args.media_kind,
+                active_only=args.active_only
             )
             results = {
                 "original": original[:50],
@@ -168,21 +196,27 @@ def main() -> int:
         unload_shared_embedder()
         db.close()
 
-    previous = json.loads(reference_file.read_text(encoding="utf-8"))
-    expected = {
-        row["id"]: row["rank_after"] for row in previous["results"]
-        if row["language"] == "en"
-    }
-    actual = {row["id"]: row["ranks"]["original"] for row in result_rows}
-    mismatches = [
-        {"id": id, "expected": expected.get(id), "actual": actual.get(id)}
-        for id in sorted(set(expected) | set(actual))
-        if id not in expected or id not in actual or expected[id] != actual[id]
-    ]
+    mismatches = []
+    if reference_file is not None:
+        previous = json.loads(reference_file.read_text(encoding="utf-8"))
+        expected = {
+            row["id"]: row["rank_after"] for row in previous["results"]
+            if row["language"] == "en"
+        }
+        actual = {row["id"]: row["ranks"]["original"] for row in result_rows}
+        mismatches = [
+            {"id": mid, "expected": expected.get(mid), "actual": actual.get(mid)}
+            for mid in sorted(set(expected) | set(actual))
+            if mid not in expected or mid not in actual
+            or expected[mid] != actual[mid]
+        ]
     report = {
         "study": "en-to-ru-query-translation-expansion-v1",
-        "mode": "offline-frozen-20-English-queries",
-        "baseline_matches_saved_ranks": not mismatches,
+        "mode": f"offline-{args.media_kind}-English-{len(corpus)}-queries",
+        "active_only": args.active_only,
+        "excluded_inactive_labeled_cases": original_count - len(corpus),
+        "baseline_matches_saved_ranks": None if reference_file is None
+                                        else not mismatches,
         "baseline_mismatches": mismatches,
         "snapshot_media": media_count,
         "snapshot_sha256": digest(snapshot),
@@ -199,7 +233,7 @@ def main() -> int:
         "summary": summarize(result_rows, names),
         "queries": result_rows,
         "limitations": [
-            "20 curated nonindependent text stickers, no human-held-out negatives",
+            "Small curated, nonindependent corpus; no human-held-out negatives",
             "English queries only; no bidirectional RU->EN model tested",
             "Each language search already has per-pack cap and top100 truncation",
             "Result fusion uses only ranks, not calibrated modality scores",
