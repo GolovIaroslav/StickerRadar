@@ -16,6 +16,7 @@ from scripts.eval_intent_gate import compute_scores
 from scripts.eval_mixed_recall_depth import find_rank, score
 from scripts.eval_text_rescue_tail import MARGIN, rescue_tail
 from scripts.eval_vlm_caption_shadow import hash_file
+from scripts.verify_local_text_model import verify_text_model
 
 SEED = 20261026
 TOP_K = 50
@@ -158,10 +159,12 @@ def main() -> int:
     cases = validate_freeze(frozen, packet)
 
     from app import config, db, search
-    from app.embeddings import unload_shared_embedder
+    from app.embeddings import get_shared_embedder, unload_shared_embedder
     from app.text_embed import get_shared_text_embedder, unload_shared_text_embedder
     if config.DB_PATH.resolve() != paths["snapshot"] or not config.TEXT_EMBED_ENABLED:
         parser.error("Application is not configured for the frozen snapshot")
+    if config.MODEL_NAME != "google/embeddinggemma-2-gguf":
+        parser.error("This frozen study expects the EmbeddingGemma2 image model")
     import sqlite3
     with sqlite3.connect(f"file:{paths['snapshot']}?mode=ro", uri=True) as conn:
         if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
@@ -172,6 +175,14 @@ def main() -> int:
     started = time.monotonic()
     try:
         text_model = get_shared_text_embedder()
+        if text_model.model_id() != "qwen3-embedding-0.6b-q8":
+            raise ValueError("Wrong Qwen3 text index contract")
+        prefix = config.TEXT_EMBED_QUERY_PREFIX.replace("\\n", "\n")
+        text_contract = verify_text_model(
+            text_model,
+            model_path=Path(config.TEXT_EMBED_MODEL_PATH),
+            port=config.TEXT_EMBED_SERVER_PORT, query_prefix=prefix,
+        )
         english = sorted({row["query"] for row in seeded if row["lang"] == "en"})
         values = compute_scores(
             [{"query": query} for query in english], text_model.embed_texts
@@ -184,6 +195,18 @@ def main() -> int:
             seeded, search.search, search._search_without_image_model,
             margins, kinds,
         )
+        image_backend = get_shared_embedder()._backend
+        if image_backend is None or not all(
+            hasattr(image_backend, attr) for attr in ("model", "mmproj")
+        ):
+            raise ValueError("EmbeddingGemma2 image model did not initialize")
+        image_contract = {
+            "model_name": config.MODEL_NAME,
+            "gguf_basename": image_backend.model.name,
+            "gguf_sha256": hash_file(image_backend.model),
+            "mmproj_basename": image_backend.mmproj.name,
+            "mmproj_sha256": hash_file(image_backend.mmproj),
+        }
     finally:
         unload_shared_text_embedder()
         unload_shared_embedder()
@@ -196,6 +219,8 @@ def main() -> int:
         "snapshot_sha256": frozen["snapshot_sha256"],
         "selection_sha256": frozen["selection_sha256"],
         "search_source_sha256": hash_file(Path(search.__file__)),
+        "text_model_contract": text_contract,
+        "image_model_contract": image_contract,
         "evaluation_order_seed": SEED,
         "scope": "media_kind=None, active_only=True, top_k=50",
         "rescue_route": "EN only, baseline first result sticker, frozen Qwen text-prototype margin >0.03",
