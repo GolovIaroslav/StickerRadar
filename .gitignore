@@ -8,6 +8,9 @@
 *.session-journal
 data/
 
+# Local evaluation corpora may contain private Telegram media IDs and queries.
+research/diagnostics/
+
 # --- Markdown docs (local only, never commit) ---
 *.md
 !README.md
