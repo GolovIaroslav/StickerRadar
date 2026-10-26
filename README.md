@@ -362,24 +362,47 @@ StickerRadar lets the user choose **whether OCR is worth downloading at all**, a
 
 ```bash
 uv run python -m app ocr-models
-uv run python -m app ocr-benchmark --backend easyocr --limit 20 --seed 42
-uv run --with rapidocr-onnxruntime python -m app ocr-benchmark --backend rapidocr --limit 20 --seed 42 --cpu
-uv run --with easyocr python -m app ocr-benchmark --backend easyocr --limit 20 --seed 42 --cpu
-uv run python -m app ocr-benchmark --backend glm-ocr --limit 20 --seed 42
+# Accuracy against separately annotated local images:
+uv run python -m app ocr-benchmark --backend easyocr --labels data/eval/visual-labels.json --limit 20 --seed 42
+uv run python -m app ocr-benchmark --backend ppocrv5-eslav --labels data/eval/visual-labels.json --limit 20 --seed 42
+
+# Agreement with previously indexed OCR (NOT accuracy):
+uv run python -m app ocr-benchmark --backend rapidocr --agreement-with-indexed-ocr --limit 20 --seed 42 --cpu
 ```
 
-Measured on this project with **20 random real stickers** (same seed across runs):
+For visual-reference evaluation, supply your own private JSON label file:
+
+```json
+{
+  "reference_origin": "human-annotated",
+  "items": [
+    {"id": 123, "label": "visible words", "visibility": "clear"},
+    {"id": 124, "label": "", "visibility": "no_text"}
+  ]
+}
+```
+
+Mark uncertain captions as `partial` or `unreadable`; they are excluded.
+Reference origin is **self-reported, not independently verified by the program**.
+`character_error_rate` uses total edit distance divided by reference characters
+on clear-text images. `false_positive_on_blank` may include genuine watermark
+text omitted by a primary-caption label. Keep private Telegram images and labels
+local rather than sending them to online services.
+
+Historical performance measurements on **20 sampled stickers** used the *indexed
+OCR itself* as expected text. Agreement scores are **not independent accuracy
+measurements**; the timings are approximate observations on one machine:
 
 | OCR backend | Device | Approx model/runtime footprint | Speed | Quality summary |
 |---|---|---:|---:|---|
-| `easyocr` | GPU | ~300 MB download, ~469 MB observed VRAM delta | ~161 ms/image | Best overall balance here; strongest Russian sticker-text accuracy |
-| `easyocr` | CPU | ~300 MB download, ~1.3 GB RAM peak | ~611 ms/image | Same quality as GPU, but much slower |
-| `rapidocr` | CPU | ~150–250 MB assets, ~261 MB RAM peak | ~302 ms/image | Lower overhead, but often transliterates or mangles Cyrillic |
+| `easyocr` | GPU | ~300 MB download, ~469 MB observed VRAM delta | ~161 ms/image | Fast historical profile; Russian-text accuracy not established against independent labels |
+| `easyocr` | CPU | ~300 MB download, ~1.3 GB RAM peak | ~611 ms/image | Comparable historical model profile, slower than GPU |
+| `rapidocr` | CPU | ~150–250 MB assets, ~261 MB RAM peak | ~302 ms/image | Lower overhead; Cyrillic OCR errors observed in local samples |
 | `glm-ocr` | GPU + llama.cpp | ~1.43 GB GGUF + mmproj | historically ~3973 ms/image when brute-forced; now used as gated rescue pass | Best reserved for low-confidence text-like frames after a cheap detector, not for every sticker |
 
 Practical recommendation:
 
-- **Want the best default for Russian / mixed-language sticker text?** Use `easyocr`.
+- **Need a Russian/mixed-language OCR starting point?** Compare `easyocr` and `ppocrv5-eslav` on visually labeled local images.
 - **Need the lightest CPU-only option?** Use `rapidocr`.
 - **Need an experimental rescue pass for hard cases and accept slow indexing?** Try `glm-ocr` manually or as a carefully limited fallback.
 - **Do not care about exact printed text on stickers?** Disable OCR entirely and keep image-semantic search only.
