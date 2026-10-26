@@ -113,7 +113,28 @@ class TextEmbedder:
                 payload = json.loads(response.read())
         except (OSError, ValueError):
             return False
-        return payload.get("status") == "ok"
+        if payload.get("status") != "ok":
+            return False
+        props_request = urllib.request.Request(f"{self._base_url()}/props", method="GET")
+        try:
+            with urllib.request.urlopen(props_request, timeout=2) as response:
+                properties = json.loads(response.read())
+        except (OSError, ValueError) as exc:
+            raise EmbedError("Healthy embedding server did not expose model identity") from exc
+        if not isinstance(properties, dict):
+            raise EmbedError("Healthy embedding server did not report model identity")
+        reported = properties.get("model_path")
+        if not isinstance(reported, str) or not reported.strip():
+            raise EmbedError("Healthy embedding server did not report model identity")
+        expected = Path(config.TEXT_EMBED_MODEL_PATH).expanduser().resolve()
+        if not expected.is_file():
+            raise ModelNotInstalled("Configured local Qwen3 embedding model is missing")
+        if Path(reported).expanduser().resolve() != expected:
+            raise EmbedError(
+                "Local text embedding port is occupied by a different model. "
+                "Choose an unused TEXT_EMBED_SERVER_PORT."
+            )
+        return True
 
     def _ensure_server(self) -> None:
         if self._health():

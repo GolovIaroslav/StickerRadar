@@ -19,17 +19,22 @@ class _Response:
         return self._body
 
 
-def test_text_embedder_prefixes_queries_batches_and_normalizes(monkeypatch):
+def test_text_embedder_prefixes_queries_batches_and_normalizes(monkeypatch, tmp_path):
     from app import text_embed
 
     monkeypatch.setattr(text_embed.config, "TEXT_EMBED_BACKEND", "llamacpp")
     monkeypatch.setattr(text_embed.config, "TEXT_EMBED_QUERY_PREFIX", "Q\\n")
     monkeypatch.setattr(text_embed.config, "TEXT_EMBED_SERVER_AUTOSTART", False)
+    model_file = tmp_path / "qwen.gguf"
+    model_file.write_bytes(b"fixture")
+    monkeypatch.setattr(text_embed.config, "TEXT_EMBED_MODEL_PATH", str(model_file))
     requests: list[dict] = []
 
     def fake_urlopen(request, timeout):
         if request.full_url.endswith("/health"):
             return _Response({"status": "ok"})
+        if request.full_url.endswith("/props"):
+            return _Response({"model_path": str(model_file)})
         payload = json.loads(request.data)
         requests.append(payload)
         return _Response({
@@ -68,7 +73,7 @@ def test_text_embedder_reports_missing_autostart_artifacts(monkeypatch, tmp_path
         raise AssertionError("missing llama-server should raise ModelNotInstalled")
 
 
-def test_text_embedder_restores_space_after_qwen_query_marker(monkeypatch):
+def test_text_embedder_restores_space_after_qwen_query_marker(monkeypatch, tmp_path):
     from app import text_embed
 
     monkeypatch.setattr(text_embed.config, "TEXT_EMBED_BACKEND", "llamacpp")
@@ -77,11 +82,16 @@ def test_text_embedder_restores_space_after_qwen_query_marker(monkeypatch):
         "TEXT_EMBED_QUERY_PREFIX",
         "Instruct: retrieve a sticker caption\\nQuery:",
     )
+    model_file = tmp_path / "qwen.gguf"
+    model_file.write_bytes(b"fixture")
+    monkeypatch.setattr(text_embed.config, "TEXT_EMBED_MODEL_PATH", str(model_file))
     requests: list[dict] = []
 
     def fake_urlopen(request, timeout):
         if request.full_url.endswith("/health"):
             return _Response({"status": "ok"})
+        if request.full_url.endswith("/props"):
+            return _Response({"model_path": str(model_file)})
         payload = json.loads(request.data)
         requests.append(payload)
         return _Response({"data": [{"index": 0, "embedding": [1.0, 0.0]}]})
@@ -91,3 +101,64 @@ def test_text_embedder_restores_space_after_qwen_query_marker(monkeypatch):
     text_embed.TextEmbedder().embed_text("sad", is_query=True)
 
     assert requests[0]["input"] == ["Instruct: retrieve a sticker caption\nQuery: sad"]
+
+
+
+def test_rejects_healthy_local_server_with_different_model(monkeypatch, tmp_path):
+    import pytest
+
+    from app import text_embed
+    from app.errors import EmbedError
+
+    desired = tmp_path / "qwen3.gguf"
+    desired.write_bytes(b"expected")
+    other = tmp_path / "other-embedding.gguf"
+    other.write_bytes(b"other")
+    monkeypatch.setattr(text_embed.config, "TEXT_EMBED_BACKEND", "llamacpp")
+    monkeypatch.setattr(text_embed.config, "TEXT_EMBED_MODEL_PATH", str(desired))
+
+    def server(request, timeout):
+        if request.full_url.endswith("/health"):
+            return _Response({"status": "ok"})
+        if request.full_url.endswith("/props"):
+            return _Response({"model_path": str(other)})
+        raise AssertionError("Unexpected network endpoint")
+    monkeypatch.setattr(text_embed.urllib.request, "urlopen", server)
+    with pytest.raises(EmbedError, match="different model"):
+        text_embed.TextEmbedder().embed_texts(["probe"], is_query=False)
+
+
+def test_healthy_local_server_must_report_correct_model_file(monkeypatch, tmp_path):
+    import pytest
+
+    from app import text_embed
+    from app.errors import EmbedError
+
+    desired = tmp_path / "qwen3.gguf"
+    desired.write_bytes(b"fixture")
+    monkeypatch.setattr(text_embed.config, "TEXT_EMBED_BACKEND", "llamacpp")
+    monkeypatch.setattr(text_embed.config, "TEXT_EMBED_MODEL_PATH", str(desired))
+
+    def server(request, timeout):
+        if request.full_url.endswith("/health"):
+            return _Response({"status": "ok"})
+        if request.full_url.endswith("/props"):
+            return _Response({"model_path": str(desired)})
+        raise AssertionError("Unexpected network endpoint")
+    monkeypatch.setattr(text_embed.urllib.request, "urlopen", server)
+    assert text_embed.TextEmbedder()._health() is True
+
+    def bad_props(request, timeout):
+        if request.full_url.endswith("/health"):
+            return _Response({"status": "ok"})
+        return _Response({})
+    monkeypatch.setattr(text_embed.urllib.request, "urlopen", bad_props)
+    with pytest.raises(EmbedError, match="model identity"):
+        text_embed.TextEmbedder()._health()
+
+    from app.errors import ModelNotInstalled
+
+    monkeypatch.setattr(text_embed.urllib.request, "urlopen", server)
+    desired.unlink()
+    with pytest.raises(ModelNotInstalled, match="Qwen3 embedding model"):
+        text_embed.TextEmbedder()._health()
