@@ -45,27 +45,39 @@ async def _run() -> None:
     config.ensure_dirs()
 
     # Import lazily to avoid heavy startup cost when running scripts
-    from app.tg_user import TgUserClient
     from aiogram import Bot
+    from aiogram.exceptions import (
+        TelegramNetworkError,
+        TelegramRetryAfter,
+        TelegramServerError,
+    )
 
     from app.bot import build_dispatcher, register_commands
+    from app.tg_user import TgUserClient
 
-    bot = Bot(token=config.BOT_TOKEN)
-    dp = build_dispatcher()
+    async with Bot(token=config.BOT_TOKEN) as bot:
+        dp = build_dispatcher()
+        try:
+            await register_commands(bot)
+        except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter) as exc:
+            # The bot command menu is optional. Polling can recover after a
+            # brief DNS outage even if this startup request could not.
+            log.warning("Telegram command menu unavailable; continuing: %s", exc)
 
-    await register_commands(bot)
+        tg = TgUserClient(config.TG_API_ID, config.TG_API_HASH, config.SESSION_PATH)
 
-    tg = TgUserClient(config.TG_API_ID, config.TG_API_HASH, config.SESSION_PATH)
+        log.info("Starting StickerRadar …")
+        log.info("Bot: polling   |   Telethon: user-client")
 
-    log.info("Starting StickerRadar …")
-    log.info("Bot: polling   |   Telethon: user-client")
-
-    async with tg:
-        await asyncio.gather(
-            dp.start_polling(bot, handle_signals=False, tg_client=tg),
-            tg.keepalive(),
-            _idle_unload_task(),
-        )
+        async with tg:
+            await asyncio.gather(
+                dp.start_polling(
+                    bot, handle_signals=False, close_bot_session=False,
+                    tg_client=tg,
+                ),
+                tg.keepalive(),
+                _idle_unload_task(),
+            )
 
 
 def cli_main() -> None:

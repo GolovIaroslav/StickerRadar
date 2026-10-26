@@ -9,14 +9,47 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+from typing import Any, Awaitable, Callable
 
 from aiogram import Bot
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 from app import config, db
 from app.search import SearchResult
 
 log = logging.getLogger(__name__)
+
+
+async def _retry_transient_send(send: Callable[[], Awaitable[Any]]) -> Any:
+    """Retry at most once; never immediately retry a long Telegram flood wait."""
+    for attempt in range(2):
+        try:
+            return await send()
+        except TelegramRetryAfter as exc:
+            if attempt or exc.retry_after > 10:
+                raise
+            await asyncio.sleep(max(1, exc.retry_after))
+        except (TelegramNetworkError, TelegramServerError):
+            if attempt:
+                raise
+            # A timed-out request might already have sent its message.
+            # Keep retries bounded to avoid excessive duplicate sends.
+            await asyncio.sleep(0.75)
+    raise RuntimeError("Unreachable send retry state")
+
+
+def _invalid_cached_file_id(exc: TelegramBadRequest) -> bool:
+    message = str(exc).lower()
+    return any(marker in message for marker in (
+        "wrong file identifier", "file_id_invalid", "wrong file_id",
+        "file reference expired", "file is unavailable",
+    ))
 
 
 def _pack_markup(result: SearchResult) -> InlineKeyboardMarkup | None:
@@ -40,9 +73,9 @@ async def send_result(bot: Bot, chat_id: int, result: SearchResult) -> bool:
     """
     if result.bot_cache_status == "cached" and result.bot_file_id:
         success = await _send_cached(bot, chat_id, result)
-        if success:
-            return True
-        # cache may be stale — fall through to upload
+        if success is not False:
+            return success is True
+        # Only an invalid cached file ID should fall through to an upload.
 
     if result.local_path and Path(result.local_path).exists():
         return await _send_upload(bot, chat_id, result)
@@ -51,17 +84,27 @@ async def send_result(bot: Bot, chat_id: int, result: SearchResult) -> bool:
     return False
 
 
-async def _send_cached(bot: Bot, chat_id: int, result: SearchResult) -> bool:
+async def _send_cached(bot: Bot, chat_id: int, result: SearchResult) -> bool | None:
     markup = _pack_markup(result)
     try:
         if result.bot_send_method == "sticker":
-            await bot.send_sticker(chat_id, result.bot_file_id, reply_markup=markup)
+            await _retry_transient_send(
+                lambda: bot.send_sticker(chat_id, result.bot_file_id, reply_markup=markup)
+            )
         else:
-            await bot.send_animation(chat_id, result.bot_file_id, reply_markup=markup)
+            await _retry_transient_send(
+                lambda: bot.send_animation(chat_id, result.bot_file_id, reply_markup=markup)
+            )
         return True
+    except TelegramBadRequest as exc:
+        if _invalid_cached_file_id(exc):
+            log.warning("Invalid cached file_id for media_id=%s; retrying upload", result.media_id)
+            return False
+        log.warning("Cached send rejected for media_id=%s: %s", result.media_id, exc)
+        return None
     except Exception as e:
         log.warning("Cached send failed for media_id=%s: %s", result.media_id, e)
-        return False
+        return None
 
 
 async def _send_upload(bot: Bot, chat_id: int, result: SearchResult) -> bool:
@@ -69,13 +112,16 @@ async def _send_upload(bot: Bot, chat_id: int, result: SearchResult) -> bool:
     send_method = _pick_send_method(result)
     markup = _pack_markup(result)
     try:
-        file = FSInputFile(path)
         if send_method == "sticker":
-            msg = await bot.send_sticker(chat_id, file, reply_markup=markup)
+            msg = await _retry_transient_send(
+                lambda: bot.send_sticker(chat_id, FSInputFile(path), reply_markup=markup)
+            )
             file_id = msg.sticker.file_id
             file_unique_id = msg.sticker.file_unique_id
         else:
-            msg = await bot.send_animation(chat_id, file, reply_markup=markup)
+            msg = await _retry_transient_send(
+                lambda: bot.send_animation(chat_id, FSInputFile(path), reply_markup=markup)
+            )
             file_id = msg.animation.file_id
             file_unique_id = msg.animation.file_unique_id
 

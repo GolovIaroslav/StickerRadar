@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import signal
 import tempfile
+from functools import partial
 from html import escape
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -13,8 +16,15 @@ from typing import Any, Awaitable, Callable
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.filters import Command
 from aiogram.types import (
-    Animation, BotCommand, CallbackQuery, Document, InlineKeyboardButton,
-    InlineKeyboardMarkup, Message, Sticker, TelegramObject,
+    Animation,
+    BotCommand,
+    CallbackQuery,
+    Document,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    Sticker,
+    TelegramObject,
 )
 
 from app import config, db
@@ -27,6 +37,22 @@ _sync_lock = asyncio.Lock()
 # button_msg_id → (query, candidate_cursor, already_shown)
 _more_state: dict[int, tuple[str, int, int]] = {}
 _MORE_STATE_MAX = 200
+
+
+def _acquire_sync_disk_lock() -> int | None:
+    """Coordinate /sync with the separate background embedding worker."""
+    try:
+        import fcntl
+    except ImportError:
+        return -1  # No Linux flock-based worker on Windows.
+    config.ensure_dirs()
+    fd = os.open(config.DATA_DIR / "model-backfill.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
 
 
 async def _send_more_button(bot: Bot, chat_id: int, query: str, cursor: int, shown: int) -> None:
@@ -58,6 +84,26 @@ def _owner_only(message: Message) -> bool:
     return message.from_user is not None and message.from_user.id == config.OWNER_USER_ID
 
 
+def _cuda_context_active() -> bool:
+    """Whether this process retains a PyTorch CUDA context after unloading."""
+    try:
+        import torch
+        return torch.cuda.is_initialized()
+    except Exception:
+        return False
+
+
+def _is_systemd_managed() -> bool:
+    """A systemd restart is the only way to release a process CUDA context."""
+    return bool(os.environ.get("INVOCATION_ID"))
+
+
+def _schedule_process_restart() -> None:
+    """Exit after the Telegram response has had a moment to be delivered."""
+    loop = asyncio.get_running_loop()
+    loop.call_later(1, os.kill, os.getpid(), signal.SIGTERM)
+
+
 @router.message(Command("start"))
 async def cmd_start(message: Message) -> None:
     if not _owner_only(message):
@@ -70,7 +116,10 @@ async def cmd_start(message: Message) -> None:
         "After that, just type anything to search:\n"
         "  <i>crying cat</i>  ·  <i>smug</i>  ·  <i>laughing</i>  ·  <i>facepalm</i>\n\n"
         "/sync — index stickers\n"
+        "/gif — search only GIFs\n"
+        "/sticker — search only stickers\n"
         "/status — index stats\n"
+        "/models — model status and install commands\n"
         "/help — tips",
         parse_mode="HTML",
     )
@@ -94,8 +143,13 @@ async def cmd_help(message: Message) -> None:
         "<b>By description:</b>\n"
         "  <i>sad cat</i>  ·  <i>thumbs up</i>  ·  <i>anime girl surprised</i>"
         f"{ocr_tip}\n\n"
+        "<b>Only GIFs:</b> <code>/gif sleepy white cat</code>\n"
+        "<b>Only stickers:</b> <code>/sticker laughing cat</code>\n"
+        "You can also type <code>gif: sleepy white cat</code>.\n\n"
         "Results are ranked by visual similarity + text match. "
-        "Up to 3 stickers per pack per query.",
+        "Up to 3 stickers per pack per query.\n\n"
+        "If the model disappeared after clearing the cache, send /models: the bot "
+        "will show the exact install command.",
         parse_mode="HTML",
     )
 
@@ -106,6 +160,7 @@ async def cmd_status(message: Message) -> None:
         return
     counts = db.get_status_counts()
     active_embeddings = db.count_embeddings_for_model(config.MODEL_NAME)
+    model_indexed, model_total = db.model_index_progress(config.MODEL_NAME)
     ocr_line = f"  OCR text:     {counts['ocr']}\n" if config.OCR_ENABLED else ""
     await message.answer(
         f"Index status:\n"
@@ -113,7 +168,9 @@ async def cmd_status(message: Message) -> None:
         f"  Downloaded:   {counts['downloaded']}\n"
         f"  Previewed:    {counts['previewed']}\n"
         f"  Embedded:     {counts['embedded']}\n"
-        f"  Active model: {active_embeddings} frames for {config.MODEL_NAME}\n"
+        f"  Active model: {model_indexed}/{model_total} media indexed "
+        f"({active_embeddings} frames)\n"
+        f"  Model name:   {config.MODEL_NAME}\n"
         f"{ocr_line}"
         f"  Failed:       {counts['failed']}"
     )
@@ -123,12 +180,45 @@ async def cmd_status(message: Message) -> None:
 async def cmd_models(message: Message) -> None:
     if not _owner_only(message):
         return
-    from app.model_artifacts import ARTIFACTS, artifact_ready
-    lines = ["<b>Model artifacts (local-only runtime)</b>"]
+    from app.model_artifacts import ARTIFACTS, artifact_ready, get_artifact, resolve_model_path
+    from app.model_installer import (
+        install_command,
+        installation_hint,
+        installation_id_for_model,
+    )
+
+    active_id = installation_id_for_model(config.MODEL_NAME)
+    active_artifact = get_artifact(active_id)
+    active_ready = (
+        artifact_ready(active_artifact)
+        if active_artifact is not None and active_artifact.key == "embedding:embeddinggemma2-gguf"
+        else resolve_model_path(config.MODEL_NAME, config.EMBEDDING_MODEL_PATH) is not None
+    )
+    lines = [
+        "<b>🧠 StickerRadar models</b>",
+        f"Active: <code>{escape(config.MODEL_NAME)}</code> "
+        f"({'✅ installed' if active_ready else '❌ missing'})",
+    ]
+    if not active_ready:
+        lines.extend([
+            "",
+            "Run this from the project directory:",
+            f"<code>{escape(install_command(active_id))}</code>",
+            "After downloading, rebuild the index once:",
+            "<code>uv run python -m app sync --reindex</code>",
+        ])
+
+    lines.extend(["", "<b>Additional artifacts</b>"])
     for artifact in ARTIFACTS:
-        marker = "✅" if artifact_ready(artifact) else "⬜"
-        lines.append(f"{marker} <code>{artifact.key}</code> — {artifact.size} — {artifact.license}")
-    lines.append("\nNothing is downloaded automatically. Install explicitly with the CLI.")
+        if artifact.capability == "embedding":
+            ready = resolve_model_path(artifact.source) is not None
+        else:
+            ready = artifact_ready(artifact)
+        marker = "✅" if ready else "⬜"
+        lines.append(f"{marker} <code>{escape(artifact.key)}</code> — {artifact.size}")
+        if not ready:
+            lines.append(f"  <code>{escape(installation_hint(artifact.key))}</code>")
+    lines.append("\nModels are never downloaded during search; use the command above explicitly.")
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
@@ -151,10 +241,21 @@ async def cmd_unload(message: Message) -> None:
         unloaded.append("image embedding model")
     if text_unloaded:
         unloaded.append("text embedding server")
-    await message.answer(
-        "🧹 Unloaded from RAM/VRAM: " + ", ".join(unloaded) + "."
-        if unloaded else "No StickerRadar model was loaded — nothing to unload."
-    )
+    cuda_context_active = _cuda_context_active()
+    if unloaded:
+        response = "🧹 Unloaded from RAM/VRAM: " + ", ".join(unloaded) + "."
+    else:
+        response = "No StickerRadar model was loaded."
+
+    if cuda_context_active:
+        if _is_systemd_managed():
+            response += " Restarting the bot to release the remaining CUDA context."
+        else:
+            response += " The remaining CUDA context is released when the bot process exits."
+    await message.answer(response)
+
+    if cuda_context_active and _is_systemd_managed():
+        _schedule_process_restart()
 
 
 @router.message(Command("pipeline"))
@@ -202,7 +303,15 @@ async def cmd_sync(message: Message, bot: Bot, tg_client) -> None:
 
     loop = asyncio.get_running_loop()
     async with _sync_lock:
+        sync_fd: int | None = None
         try:
+            sync_fd = _acquire_sync_disk_lock()
+            if sync_fd is None:
+                await update(
+                    "Visual indexing is already running in a separate process. "
+                    "Wait for it to finish before starting /sync."
+                )
+                return
             from app.scanner import (
                 _run_download,
                 _run_embed,
@@ -212,6 +321,7 @@ async def cmd_sync(message: Message, bot: Bot, tg_client) -> None:
                 _run_text_embed_backfill,
             )
 
+            db.requeue_failed_pipeline_items()
             await update("Syncing metadata…")
             await _run_metadata_sync(None, client=tg_client)
             c = db.get_status_counts()
@@ -264,6 +374,9 @@ async def cmd_sync(message: Message, bot: Bot, tg_client) -> None:
         except Exception as e:
             log.exception("Sync failed")
             await update(f"Sync failed: {e}")
+        finally:
+            if sync_fd is not None and sync_fd >= 0:
+                os.close(sync_fd)
 
 
 def _is_gif_document(document: Document | None) -> bool:
@@ -345,6 +458,15 @@ async def handle_reply_media(message: Message, bot: Bot) -> None:
         await status.edit_text(f"Не удалось разобрать медиа: {exc}")
 
 
+def _parse_scoped_query(query: str) -> tuple[str, str | None]:
+    """Keep the media filter in the original query so pagination retains it."""
+    query = query.strip()
+    for prefix, kind in (("gif:", "gif"), ("sticker:", "sticker")):
+        if query.lower().startswith(prefix):
+            return query[len(prefix):].strip(), kind
+    return query, None
+
+
 async def _send_query_page(
     bot: Bot,
     chat_id: int,
@@ -356,14 +478,20 @@ async def _send_query_page(
     from app.sender import select_sendable_page, send_results
 
     page_size = config.TOP_K
-    candidate_limit = max(page_size, cursor + page_size)
+    # Fetch one lookahead result: a full page does not imply another page.
+    candidate_limit = max(page_size, cursor + page_size) + 1
+    search_query, media_kind = _parse_scoped_query(query)
+    if not search_query:
+        return 0, cursor, False
     sent_total = 0
     next_cursor = cursor
     results: list = []
     while sent_total < page_size:
-        results = await asyncio.get_running_loop().run_in_executor(
-            None, search_mod.search, query, candidate_limit
+        search_call = partial(
+            search_mod.search, search_query, candidate_limit,
+            media_kind=media_kind, active_only=True,
         )
+        results = await asyncio.get_running_loop().run_in_executor(None, search_call)
         # Text search must not hide the best match merely because it was
         # sent in a previous query. The candidate cursor prevents repeats
         # between pages of this query.
@@ -377,9 +505,15 @@ async def _send_query_page(
             recent_packs=recent_packs,
         )
         if batch:
-            sent_total += await send_results(
+            sent_now = await send_results(
                 bot, chat_id, batch, exclude_recent=False
             )
+            sent_total += sent_now
+            if sent_now == 0:
+                # Usually an unavailable Telegram API or missing local files.
+                # Do not try every remaining indexed item on the same failure.
+                log.warning("All %d selected search results failed to send", len(batch))
+                return sent_total, next_cursor, False
         log.info(
             "Text search page query=%r candidate_limit=%d selected=%d sent_total=%d cursor=%d",
             query,
@@ -390,33 +524,31 @@ async def _send_query_page(
         )
         if sent_total >= page_size:
             break
+        if next_cursor < len(results):
+            # A failed individual send may leave a usable lookahead candidate.
+            continue
         if next_cursor >= len(results) and len(results) >= candidate_limit:
             candidate_limit += page_size
             continue
         break
 
-    has_more = next_cursor < len(results) or len(results) >= candidate_limit
+    has_more = next_cursor < len(results)
+    if not has_more and len(results) >= candidate_limit:
+        # A partial send may consume the one lookahead candidate. Probe one
+        # more item rather than showing an empty "More" page at the boundary.
+        probe = partial(
+            search_mod.search, search_query, candidate_limit + 1,
+            media_kind=media_kind, active_only=True,
+        )
+        next_results = await asyncio.get_running_loop().run_in_executor(None, probe)
+        has_more = len(next_results) > next_cursor
     return sent_total, next_cursor, has_more
 
 
-@router.message()
-async def handle_query(message: Message, bot: Bot) -> None:
-    if not _owner_only(message):
-        return
-    if not message.text:
-        return
-
-    query = message.text.strip()
-    if not query:
-        return
-
+async def _run_query(message: Message, bot: Bot, query: str) -> None:
     counts = db.get_status_counts()
-    active_embeddings = db.count_embeddings_for_model(config.MODEL_NAME)
-    if counts["embedded"] == 0 or active_embeddings == 0:
-        await message.answer(
-            "Index for the active model is empty. Run /sync first.\n"
-            f"Active model: {config.MODEL_NAME}"
-        )
+    if counts["total"] == 0:
+        await message.answer("No media indexed yet. Run /sync first.")
         return
 
     try:
@@ -434,6 +566,30 @@ async def handle_query(message: Message, bot: Bot) -> None:
         return
     if has_more:
         await _send_more_button(bot, message.chat.id, query, cursor, sent)
+
+
+@router.message(Command("gif"))
+@router.message(Command("sticker"))
+async def cmd_search_kind(message: Message, bot: Bot) -> None:
+    if not _owner_only(message):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    command = parts[0].lstrip("/").split("@", 1)[0].lower() if parts else ""
+    if command not in {"gif", "sticker"}:
+        return
+    if len(parts) < 2 or not parts[1].strip():
+        await message.answer(f"Use /{command} followed by a search description.")
+        return
+    await _run_query(message, bot, f"{command}: {parts[1].strip()}")
+
+
+@router.message()
+async def handle_query(message: Message, bot: Bot) -> None:
+    if not _owner_only(message) or not message.text:
+        return
+    query = message.text.strip()
+    if query:
+        await _run_query(message, bot, query)
 
 
 @router.callback_query(F.data == "more")
@@ -474,7 +630,9 @@ async def register_commands(bot: Bot) -> None:
     await bot.set_my_commands([
         BotCommand(command="sync",   description="Scan and index your stickers / GIFs"),
         BotCommand(command="status", description="Show index statistics"),
-        BotCommand(command="models", description="Show local model artifacts"),
+        BotCommand(command="gif", description="Search only saved GIFs"),
+        BotCommand(command="sticker", description="Search only stickers"),
+        BotCommand(command="models", description="Show model status and install commands"),
         BotCommand(command="pipeline", description="Configure OCR/VLM for this run"),
         BotCommand(command="unload", description="Unload StickerRadar models from RAM now"),
         BotCommand(command="help",   description="Usage examples and tips"),
