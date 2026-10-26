@@ -235,8 +235,15 @@ The `gif: sleepy cat` and `sticker: laughing cat` prefixes work like the
 corresponding commands. The media filter is preserved when using **More 10**.
 Archived items are never deleted merely because Telegram no longer lists them.
 
-For repeatable semantic search measurements against the currently saved GIFs:
-`python -m scripts.eval_curated_search --media-kind gif --active-only`.
+For repeatable semantic search measurements against currently saved GIFs, provide
+your own **local, privately stored** evaluation corpus:
+
+```bash
+python -m scripts.eval_curated_search --media-kind gif --active-only --corpus /path/to/local-gif-corpus.json
+```
+
+The corpus is a JSON list of records with `id`, `ru`, and `en` fields.
+It is intentionally excluded from Git because it references private Telegram media.
 
 ---
 

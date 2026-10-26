@@ -95,6 +95,12 @@ def main() -> int:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
+    if not args.corpus.is_file():
+        parser.error(
+            f"Evaluation corpus not found: {args.corpus}. "
+            "Supply --corpus with a local labeled JSON file; "
+            "private corpora are intentionally not bundled."
+        )
     cases = json.loads(args.corpus.read_text(encoding="utf-8"))
     from app import db, search
     from app.embeddings import unload_shared_embedder

@@ -1,11 +1,23 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from scripts.eval_curated_search import evaluate_cases, select_current_cases
+
+
+def test_missing_private_eval_corpus_gives_actionable_error(monkeypatch, tmp_path, capsys):
+    from scripts import eval_curated_search
+
+    monkeypatch.setattr(eval_curated_search, "DEFAULT_CORPUS", tmp_path / "private.json")
+    monkeypatch.setattr(sys, "argv", ["eval_curated_search.py"])
+    with pytest.raises(SystemExit) as failure:
+        eval_curated_search.main()
+    assert failure.value.code == 2
+    assert "Supply --corpus" in capsys.readouterr().err
 
 
 def test_curated_gif_eval_reports_bilingual_recall():
