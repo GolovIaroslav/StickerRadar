@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from pathlib import Path
-from typing import Any
 
 from app import config
 
@@ -81,11 +79,12 @@ CREATE TABLE IF NOT EXISTS media_frames (
 );
 
 CREATE TABLE IF NOT EXISTS frame_embeddings (
-  frame_id   INTEGER PRIMARY KEY REFERENCES media_frames(id) ON DELETE CASCADE,
+  frame_id   INTEGER NOT NULL REFERENCES media_frames(id) ON DELETE CASCADE,
   model_name TEXT NOT NULL,
   dim        INTEGER NOT NULL,
   vector     BLOB NOT NULL,            -- normalized float32 bytes
-  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (frame_id, model_name)
 );
 
 CREATE TABLE IF NOT EXISTS media_text_embeddings (
@@ -200,6 +199,7 @@ END;
 # ---------------------------------------------------------------------------
 
 _local = threading.local()
+_schema_lock = threading.Lock()
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -304,6 +304,36 @@ def _migrate(conn: sqlite3.Connection) -> None:
               PRIMARY KEY (media_id, model_name)
             )"""
         )
+    frame_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='frame_embeddings'"
+    ).fetchone()
+    if frame_table is not None:
+        pk = [
+            row[1] for row in sorted(
+                conn.execute("PRAGMA table_info(frame_embeddings)"),
+                key=lambda row: row[5],
+            ) if row[5]
+        ]
+        if pk == ["frame_id"]:
+            conn.execute(
+                """CREATE TABLE frame_embeddings_new (
+                  frame_id INTEGER NOT NULL REFERENCES media_frames(id) ON DELETE CASCADE,
+                  model_name TEXT NOT NULL,
+                  dim INTEGER NOT NULL,
+                  vector BLOB NOT NULL,
+                  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                  PRIMARY KEY (frame_id, model_name)
+                )"""
+            )
+            conn.execute(
+                """INSERT INTO frame_embeddings_new
+                   (frame_id, model_name, dim, vector, created_at)
+                   SELECT frame_id, model_name, dim, vector, created_at
+                   FROM frame_embeddings"""
+            )
+            conn.execute("DROP TABLE frame_embeddings")
+            conn.execute("ALTER TABLE frame_embeddings_new RENAME TO frame_embeddings")
+            changed = True
     if changed:
         conn.commit()
 
@@ -312,11 +342,18 @@ def get_conn() -> sqlite3.Connection:
     conn: sqlite3.Connection | None = getattr(_local, "conn", None)
     if conn is None:
         config.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(config.DB_PATH))
-        conn.row_factory = sqlite3.Row
-        _migrate(conn)  # add new columns to existing DBs before schema runs
-        conn.executescript(_SCHEMA)  # idempotent — CREATE TABLE IF NOT EXISTS
-        conn.commit()
+        # Every thread owns its connection, but the first-time schema writes
+        # must be serialized or concurrent searches hit "database is locked".
+        with _schema_lock:
+            conn = sqlite3.connect(str(config.DB_PATH))
+            try:
+                conn.row_factory = sqlite3.Row
+                _migrate(conn)  # add new columns to existing DBs before schema runs
+                conn.executescript(_SCHEMA)  # idempotent — CREATE TABLE IF NOT EXISTS
+                conn.commit()
+            except BaseException:
+                conn.close()
+                raise
         _local.conn = conn
     return conn
 
@@ -517,6 +554,7 @@ def upsert_frame(
         INSERT INTO media_frames (media_id, frame_index, frame_pos, preview_path, width, height)
         VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(media_id, frame_index) DO UPDATE SET
+            frame_pos=excluded.frame_pos,
             preview_path=excluded.preview_path,
             width=excluded.width,
             height=excluded.height
@@ -531,6 +569,16 @@ def upsert_frame(
     return row["id"]
 
 
+def delete_frames_outside_count(media_id: int, frame_count: int) -> None:
+    """Trim obsolete frame indices without dropping existing model vectors."""
+    conn = get_conn()
+    conn.execute(
+        "DELETE FROM media_frames WHERE media_id=? AND frame_index>=?",
+        (media_id, frame_count),
+    )
+    conn.commit()
+
+
 def upsert_frame_embedding(
     *,
     frame_id: int,
@@ -543,8 +591,7 @@ def upsert_frame_embedding(
         """
         INSERT INTO frame_embeddings (frame_id, model_name, dim, vector)
         VALUES (?, ?, ?, ?)
-        ON CONFLICT(frame_id) DO UPDATE SET
-            model_name=excluded.model_name,
+        ON CONFLICT(frame_id, model_name) DO UPDATE SET
             dim=excluded.dim,
             vector=excluded.vector,
             created_at=CURRENT_TIMESTAMP
@@ -604,29 +651,44 @@ def upsert_ocr_shadow(
     conn.commit()
 
 
-def mark_items_for_model(model_name: str) -> int:
+def mark_items_for_model(model_name: str, limit: int | None = None) -> int:
     """
-    Find downloaded items that have NO embedding for `model_name` and mark them
-    pending for embedding (so a plain `sync` re-does only what's needed when the
-    model changes). Preview is re-flagged ONLY when the preview frames are
-    missing on disk — so an interrupted run resumes at embed instead of
-    re-extracting frames it already has. Returns the number of items flagged.
+    Find downloaded items missing frame or up-to-date OCR-text embeddings for
+    `model_name`. Preview is re-flagged ONLY when frames are missing on disk,
+    so an interrupted run resumes without replacing old model vectors.
+    Returns the number of items flagged.
     """
     from pathlib import Path
 
     conn = get_conn()
     rows = conn.execute(
         """
-        SELECT id, local_path FROM media_items
-        WHERE download_status='ok'
-          AND id NOT IN (
-            SELECT DISTINCT mf.media_id
-            FROM media_frames mf
-            JOIN frame_embeddings fe ON fe.frame_id = mf.id
-            WHERE fe.model_name = ?
+        SELECT mi.id, mi.local_path FROM media_items mi
+        WHERE mi.download_status='ok'
+          AND mi.preview_status != 'failed'
+          AND (
+            NOT EXISTS (SELECT 1 FROM media_frames mf WHERE mf.media_id=mi.id)
+            OR EXISTS (
+              SELECT 1 FROM media_frames mf
+              WHERE mf.media_id=mi.id
+                AND NOT EXISTS (
+                  SELECT 1 FROM frame_embeddings fe
+                  WHERE fe.frame_id=mf.id AND fe.model_name=?
+                )
+            )
+            OR (
+              mi.ocr_status='ok' AND TRIM(COALESCE(mi.ocr_text,''))!=''
+              AND NOT EXISTS (
+                SELECT 1 FROM media_text_embeddings mte
+                WHERE mte.media_id=mi.id AND mte.model_name=?
+                  AND mte.source_text=TRIM(mi.ocr_text)
+              )
+            )
           )
+        ORDER BY mi.id
+        LIMIT ?
         """,
-        (model_name,),
+        (model_name, model_name, -1 if limit is None else max(0, limit)),
     ).fetchall()
 
     redownload = 0
@@ -693,6 +755,37 @@ def count_embeddings_for_model(model_name: str) -> int:
     return get_conn().execute(
         "SELECT COUNT(*) FROM frame_embeddings WHERE model_name=?", (model_name,)
     ).fetchone()[0]
+
+
+def model_index_progress(model_name: str) -> tuple[int, int]:
+    """Return (fully indexed media, eligible media), not just a count of frames."""
+    row = get_conn().execute(
+        """
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN
+                 EXISTS (SELECT 1 FROM media_frames mf WHERE mf.media_id=mi.id)
+                 AND NOT EXISTS (
+                   SELECT 1 FROM media_frames mf
+                   WHERE mf.media_id=mi.id AND NOT EXISTS (
+                     SELECT 1 FROM frame_embeddings fe
+                     WHERE fe.frame_id=mf.id AND fe.model_name=?
+                   )
+                 )
+                 AND (
+                   mi.ocr_status!='ok' OR TRIM(COALESCE(mi.ocr_text,''))=''
+                   OR EXISTS (
+                     SELECT 1 FROM media_text_embeddings mte
+                     WHERE mte.media_id=mi.id AND mte.model_name=?
+                       AND mte.source_text=TRIM(mi.ocr_text)
+                   )
+                 )
+               THEN 1 ELSE 0 END) AS indexed
+        FROM media_items mi
+        WHERE mi.download_status='ok' AND mi.preview_status!='failed'
+        """,
+        (model_name, model_name),
+    ).fetchone()
+    return int(row["indexed"] or 0), int(row["total"])
 
 
 def count_text_embeddings_for_model(model_name: str) -> int:
@@ -771,6 +864,21 @@ def list_pending_downloads(limit: int = 100) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+def requeue_failed_pipeline_items() -> dict[str, int]:
+    """Retry failed stages at the start of a new full sync, preserving completed work."""
+    conn = get_conn()
+    counts: dict[str, int] = {}
+    for stage in ("download", "preview", "ocr", "embed"):
+        status = f"{stage}_status"
+        cursor = conn.execute(
+            f"UPDATE media_items SET {status}='pending', updated_at=CURRENT_TIMESTAMP "
+            f"WHERE {status}='failed'"
+        )
+        counts[stage] = cursor.rowcount
+    conn.commit()
+    return counts
+
+
 def list_pending_previews(limit: int = 100) -> list[sqlite3.Row]:
     return get_conn().execute(
         "SELECT * FROM media_items WHERE download_status='ok' AND preview_status='pending' LIMIT ?",
@@ -822,7 +930,15 @@ def mark_ocr_ok(
     model_ref: str | None = None,
     pipeline_version: str | None = None,
 ) -> None:
-    get_conn().execute(
+    conn = get_conn()
+    previous = conn.execute(
+        "SELECT ocr_text FROM media_items WHERE id=?", (media_id,)
+    ).fetchone()
+    # OCR changes invalidate all text vectors, including when text disappears.
+    # Otherwise the old caption can still be returned by semantic search.
+    if previous is not None and (previous["ocr_text"] or "") != (ocr_text or ""):
+        conn.execute("DELETE FROM media_text_embeddings WHERE media_id=?", (media_id,))
+    conn.execute(
         """UPDATE media_items
            SET ocr_status='ok',
                ocr_text=?,
@@ -834,7 +950,7 @@ def mark_ocr_ok(
          WHERE id=?""",
         (ocr_text or None, backend, model_ref, pipeline_version, media_id),
     )
-    get_conn().commit()
+    conn.commit()
 
 
 def mark_ocr_failed(media_id: int, error: str) -> None:
@@ -886,6 +1002,8 @@ def clear_stale_source_flags(
     favorite_ids: set[str],
     recent_ids: set[str],
     saved_gif_ids: set[str],
+    *,
+    clear_installed: bool = True,
 ) -> None:
     """
     After a full metadata sync, clear source flags for items no longer present
@@ -905,7 +1023,8 @@ def clear_stale_source_flags(
         else:
             conn.execute(f"UPDATE media_items SET {flag}=0 WHERE {flag}=1")
 
-    _clear("is_installed", installed_ids)
+    if clear_installed:
+        _clear("is_installed", installed_ids)
     _clear("is_favorite", favorite_ids)
     _clear("is_recent", recent_ids)
     _clear("is_saved_gif", saved_gif_ids)
