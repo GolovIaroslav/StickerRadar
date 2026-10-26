@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -41,7 +42,10 @@ def test_sync_ocr_updates_dedicated_text_embeddings(monkeypatch):
 
 def test_sync_reocr_updates_all_dedicated_text_embeddings(monkeypatch):
     cli, _config, db, calls = _stub_sync_dependencies(monkeypatch)
-    monkeypatch.setattr(db, "force_reocr", lambda: 0)
+    monkeypatch.setattr(
+        db, "force_reocr",
+        lambda *, include_manual=False: calls.append(("include-manual", include_manual)) or 0,
+    )
     monkeypatch.setattr(db, "force_reindex", lambda: 0)
     monkeypatch.setattr(
         cli,
@@ -51,7 +55,33 @@ def test_sync_reocr_updates_all_dedicated_text_embeddings(monkeypatch):
 
     cli.cmd_sync(SimpleNamespace(profile="main", reocr=True, limit=7))
 
-    assert calls == [("reocr", None), ("text-backfill", None)]
+    assert calls == [
+        ("include-manual", False), ("reocr", None), ("text-backfill", None),
+    ]
+
+
+def test_sync_reocr_include_manual_requires_explicit_opt_in(monkeypatch):
+    cli, _config, db, calls = _stub_sync_dependencies(monkeypatch)
+    monkeypatch.setattr(
+        db, "force_reocr",
+        lambda *, include_manual=False: calls.append(("include-manual", include_manual)) or 0,
+    )
+    monkeypatch.setattr(db, "force_reindex", lambda: 0)
+    monkeypatch.setattr(cli, "_run_reocr_in_safe_batches", lambda **_kwargs: None)
+    cli.cmd_sync(SimpleNamespace(
+        profile="main", reocr=True, reocr_include_manual=True, limit=5,
+    ))
+    assert ("include-manual", True) in calls
+
+
+def test_reocr_include_manual_without_reocr_rejected_by_cli(monkeypatch, capsys):
+    import app.__main__ as cli
+
+    monkeypatch.setattr(sys, "argv", ["app", "sync", "--reocr-include-manual"])
+    with pytest.raises(SystemExit) as failure:
+        cli.main()
+    assert failure.value.code == 2
+    assert "--reocr-include-manual requires --reocr" in capsys.readouterr().err
 
 
 def test_model_install_subcommand_is_the_explicit_download_confirmation(monkeypatch):

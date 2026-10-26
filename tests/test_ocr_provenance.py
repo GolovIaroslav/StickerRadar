@@ -138,3 +138,117 @@ def test_force_reocr_clears_old_ocr_payload_and_marks_items_pending(monkeypatch,
 
     count_frame_ocr = conn.execute("SELECT COUNT(*) FROM frame_ocr").fetchone()[0]
     assert count_frame_ocr == 0
+
+
+def _seed_mixed_reocr_items(monkeypatch, tmp_path):
+    _config, db, _ocr, _scanner, conn = _prepare_modules(monkeypatch, tmp_path)
+    manual_id, manual_frame, preview = _seed_media(db, conn, tmp_path)
+    conn.execute(
+        """UPDATE media_items SET ocr_backend='manual-reviewed',
+           ocr_text='проверенная вручную надпись', ocr_model_ref='visual-reviewed',
+           ocr_pipeline_version='manual-review-v1'
+           WHERE id=?""",
+        (manual_id,),
+    )
+    normal_id = conn.execute(
+        """INSERT INTO media_items
+           (tg_document_id, media_kind, download_status, preview_status, ocr_status,
+            ocr_backend, ocr_text)
+           VALUES ('automatic-ocr', 'sticker', 'ok', 'ok', 'ok',
+                   'ppocrv5-eslav', 'обычная надпись')"""
+    ).lastrowid
+    normal_frame = db.upsert_frame(
+        media_id=normal_id, frame_index=0, frame_pos=0.0,
+        preview_path=str(preview), width=512, height=512,
+    )
+    conn.execute(
+        "INSERT INTO frame_ocr(frame_id, raw_text, norm_text) VALUES (?, ?, ?)",
+        (normal_frame, "Обычная Надпись", "обычная надпись"),
+    )
+    for media_id, text in (
+        (manual_id, "проверенная вручную надпись"),
+        (normal_id, "обычная надпись"),
+    ):
+        for model in ("embeddinggemma", "qwen3"):
+            db.upsert_media_text_embedding(
+                media_id=media_id, model_name=model, dim=2,
+                vector_bytes=b"12345678", source_text=text,
+            )
+    return db, conn, manual_id, manual_frame, normal_id
+
+
+def test_force_reocr_preserves_manual_reviewed_text_and_vectors(monkeypatch, tmp_path):
+    db, conn, manual_id, manual_frame, normal_id = _seed_mixed_reocr_items(
+        monkeypatch, tmp_path
+    )
+    before = tuple(conn.execute(
+        """SELECT ocr_status, ocr_text, ocr_backend, ocr_model_ref,
+                  ocr_pipeline_version, ocr_generated_at
+           FROM media_items WHERE id=?""",
+        (manual_id,),
+    ).fetchone())
+    vectors_before = [
+        tuple(row) for row in conn.execute(
+            """SELECT model_name,dim,vector,source_text,created_at
+               FROM media_text_embeddings WHERE media_id=? ORDER BY model_name""",
+            (manual_id,),
+        )
+    ]
+
+    assert db.force_reocr() == 1
+    assert tuple(conn.execute(
+        """SELECT ocr_status, ocr_text, ocr_backend, ocr_model_ref,
+                  ocr_pipeline_version, ocr_generated_at
+           FROM media_items WHERE id=?""",
+        (manual_id,),
+    ).fetchone()) == before
+    assert [tuple(row) for row in conn.execute(
+        """SELECT model_name,dim,vector,source_text,created_at
+           FROM media_text_embeddings WHERE media_id=? ORDER BY model_name""",
+        (manual_id,),
+    )] == vectors_before
+    assert conn.execute(
+        "SELECT count(*) FROM frame_ocr WHERE frame_id=?", (manual_frame,)
+    ).fetchone()[0] == 1
+    assert conn.execute(
+        "SELECT ocr_status FROM media_items WHERE id=?", (normal_id,)
+    ).fetchone()[0] == "pending"
+    assert conn.execute(
+        "SELECT count(*) FROM media_text_embeddings WHERE media_id=?", (normal_id,)
+    ).fetchone()[0] == 0
+    assert conn.execute(
+        "PRAGMA integrity_check"
+    ).fetchone()[0] == "ok"
+
+    # The CLI runs force_reindex() immediately after force_reocr().  Frame
+    # previews are regenerated, but curated OCR and text vectors must survive.
+    db.force_reindex()
+    assert conn.execute(
+        "SELECT ocr_text FROM media_items WHERE id=?", (manual_id,)
+    ).fetchone()[0] == "проверенная вручную надпись"
+    assert [tuple(row) for row in conn.execute(
+        """SELECT model_name,dim,vector,source_text,created_at
+           FROM media_text_embeddings WHERE media_id=? ORDER BY model_name""",
+        (manual_id,),
+    )] == vectors_before
+    assert conn.execute(
+        "PRAGMA integrity_check"
+    ).fetchone()[0] == "ok"
+
+
+def test_force_reocr_include_manual_explicitly_resets_reviewed(monkeypatch, tmp_path):
+    db, conn, manual_id, _manual_frame, normal_id = _seed_mixed_reocr_items(
+        monkeypatch, tmp_path
+    )
+    assert db.force_reocr(include_manual=True) == 2
+    for media_id in (manual_id, normal_id):
+        row = conn.execute(
+            "SELECT ocr_status,ocr_text,ocr_backend FROM media_items WHERE id=?",
+            (media_id,),
+        ).fetchone()
+        assert tuple(row) == ("pending", None, None)
+        assert conn.execute(
+            "SELECT count(*) FROM media_text_embeddings WHERE media_id=?",
+            (media_id,),
+        ).fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM frame_ocr").fetchone()[0] == 0

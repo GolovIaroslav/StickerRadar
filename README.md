@@ -199,7 +199,8 @@ uv run python -m app <command>
 | `sync --ocr` | OCR stage only |
 | `sync --embed` | Image embedding stage only |
 | `sync --ocr-text-embed` | Backfill semantic OCR-text embeddings from persisted OCR text |
-| `sync --reocr` | Safe batched re-OCR/re-embed pass for the existing local library; with `OCR_BACKEND=glm-ocr` it now prefilters frames and sends only low-confidence text-like cases into GLM |
+| `sync --reocr` | Batched re-OCR/re-embed pass; preserves manually reviewed OCR captions and their text vectors, while regenerating image frames/embeddings |
+| `sync --reocr --reocr-include-manual` | Explicitly **discard manually reviewed OCR and text vectors** as part of the rebuild (destructive; previous OCR backups in `ocr_shadow` are not automatically restored) |
 | `sync --reindex` | Re-extract previews and re-embed everything (after changing `FRAME_COUNT`) |
 | `sync --frames N` | Override frame count for this run |
 | `sync --keep-previews` | Don't auto-delete preview frames after embedding |

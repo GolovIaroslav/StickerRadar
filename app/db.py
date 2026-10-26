@@ -961,16 +961,28 @@ def mark_ocr_failed(media_id: int, error: str) -> None:
     get_conn().commit()
 
 
-def force_reocr() -> int:
-    """Drop frame-level OCR payloads and reset OCR state for previewed items."""
+def force_reocr(*, include_manual: bool = False) -> int:
+    """Reset OCR for previewed media, preserving human-reviewed captions by default."""
     conn = get_conn()
+    # A full re-OCR must not discard manually verified text and its embeddings.
+    # Explicit opt-in remains possible when deliberately replacing that review.
     conn.execute(
-        "DELETE FROM frame_ocr WHERE frame_id IN (SELECT id FROM media_frames)"
+        """DELETE FROM frame_ocr WHERE frame_id IN (
+             SELECT mf.id FROM media_frames mf
+             JOIN media_items mi ON mi.id=mf.media_id
+             WHERE (? OR COALESCE(mi.ocr_backend, '') != 'manual-reviewed')
+           )""",
+        (include_manual,),
     )
     conn.execute(
-        "DELETE FROM media_text_embeddings WHERE media_id IN (SELECT id FROM media_items WHERE preview_status='ok')"
+        """DELETE FROM media_text_embeddings WHERE media_id IN (
+             SELECT id FROM media_items
+             WHERE preview_status='ok'
+               AND (? OR COALESCE(ocr_backend, '') != 'manual-reviewed')
+           )""",
+        (include_manual,),
     )
-    conn.execute(
+    updated = conn.execute(
         """
         UPDATE media_items
         SET ocr_status='pending',
@@ -982,12 +994,12 @@ def force_reocr() -> int:
             last_error=NULL,
             updated_at=CURRENT_TIMESTAMP
         WHERE preview_status='ok'
-        """
+          AND (? OR COALESCE(ocr_backend, '') != 'manual-reviewed')
+        """,
+        (include_manual,),
     )
     conn.commit()
-    return conn.execute(
-        "SELECT COUNT(*) FROM media_items WHERE preview_status='ok' AND ocr_status='pending'"
-    ).fetchone()[0]
+    return updated.rowcount
 
 
 def list_pending_ocr(limit: int = 100) -> list[sqlite3.Row]:

@@ -240,10 +240,15 @@ def cmd_sync(args: argparse.Namespace) -> None:
         print(f"Reindex: reset {n} items to re-preview and re-embed.")
 
     if getattr(args, "reocr", False):
-        n_ocr = db.force_reocr()
+        include_manual = getattr(args, "reocr_include_manual", False)
+        if include_manual:
+            print("Warning: explicitly discarding manually reviewed OCR and its text vectors.")
+        n_ocr = db.force_reocr(include_manual=include_manual)
         n_preview = db.force_reindex()
         db.set_app_state("frame_count", str(config.FRAME_COUNT))
         print(f"Re-OCR reset: cleared OCR state for {n_ocr} previewed items.")
+        if not include_manual:
+            print("Manually reviewed captions and their text vectors are preserved.")
         print(f"Re-OCR prep: reset {n_preview} items to re-preview and re-embed.")
 
     run_preview_stage = (
@@ -700,7 +705,9 @@ def main() -> None:
     p.add_argument("--reindex", action="store_true",
                    help="Re-extract previews and re-embed everything (after changing FRAME_COUNT)")
     p.add_argument("--reocr", action="store_true",
-                   help="Full preview→OCR→embed rebuild for the existing local library using current OCR settings")
+                   help="Rebuild OCR and image embeddings; preserve manually reviewed OCR text and its vectors")
+    p.add_argument("--reocr-include-manual", action="store_true",
+                   help="Also erase human-reviewed OCR and its text vectors (requires --reocr)")
     p.add_argument("--keep-previews", action="store_true", dest="keep_previews",
                    help="Do not auto-delete preview frames after embedding")
     p.add_argument("--reocr-batch-size", type=int, default=25, metavar="N",
@@ -797,6 +804,8 @@ def main() -> None:
     sub.add_parser("run", help="Start the Telegram bot")
 
     args = parser.parse_args()
+    if args.command == "sync" and args.reocr_include_manual and not args.reocr:
+        parser.error("--reocr-include-manual requires --reocr")
 
     if not getattr(args, "profile", None):
         args.profile = _read_active_profile()
