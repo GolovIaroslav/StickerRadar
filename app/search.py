@@ -902,7 +902,9 @@ def search(
         and len(_ocr_tokens(query)) >= 3
         and bool(image_best)
         and bool(text_best)
-        and max(image_best.values()) >= 0.70
+        # The previously strict 0.70 floor discarded a visual top-three match
+        # at 0.692 even though the best OCR embedding scored below 0.50.
+        and max(image_best.values()) >= 0.69
         and max(text_best.values()) < 0.55
         and not ocr_ranked
         and not fts_ranked

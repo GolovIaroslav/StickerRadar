@@ -135,3 +135,33 @@ def test_low_confidence_qwen_never_overrides_literal_ocr(monkeypatch, media_kind
     )
     hits = search.search(query, top_k=3, media_kind=media_kind)
     assert hits[0].media_id == 2
+
+@pytest.mark.parametrize("media_kind", [None, "sticker"])
+def test_borderline_visual_sticker_can_beat_weak_ocr_semantics(monkeypatch, media_kind):
+    from app import search
+
+    # Recorded visual winner ~0.692, while Qwen OCR is unrelated (<0.50).
+    _setup_multimodal_scores(
+        monkeypatch,
+        image_scores=[0.692, 0.684, 0.672],
+        text_scores=[0.334, 0.499, 0.443],
+    )
+    hits = search.search(
+        "tell a bragging guy to get out", top_k=3, media_kind=media_kind,
+    )
+    assert hits and hits[0].media_id == 1
+
+
+@pytest.mark.parametrize("media_kind", [None, "sticker"])
+def test_unconvincing_visual_sticker_keeps_better_ocr_semantics(monkeypatch, media_kind):
+    from app import search
+
+    _setup_multimodal_scores(
+        monkeypatch,
+        image_scores=[0.686, 0.682, 0.671],
+        text_scores=[0.334, 0.499, 0.443],
+    )
+    hits = search.search(
+        "tell a bragging guy to get out", top_k=3, media_kind=media_kind,
+    )
+    assert hits and hits[0].media_id == 2
