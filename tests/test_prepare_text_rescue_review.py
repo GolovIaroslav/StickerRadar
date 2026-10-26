@@ -102,6 +102,9 @@ def test_packet_is_blinded_empty_disjoint_and_atomic(tmp_path, monkeypatch):
     assert result["unique_media"] == 31
     assert result["total_grades_per_reviewer"] == 31
     assert len(list((out / "images").glob("*.png"))) == 31
+    html = (out / "review.html").read_text(encoding="utf-8")
+    assert "Fully offline" in html
+    assert "connect-src 'none'" in html
     assert (out.stat().st_mode & 0o777) == 0o700
     private = json.loads((out / "mapping_PRIVATE.json").read_text())
     assert private["changed_queries"][0]["baseline_ids_private"] == list(range(1, 31))

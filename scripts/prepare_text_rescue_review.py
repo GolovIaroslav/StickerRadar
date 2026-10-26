@@ -174,8 +174,15 @@ def create(root: Path, snapshot: Path, baseline_file: Path,
             (stage / f"reviewer_{reviewer}_cards.md").write_text(
                 "\n".join(markdown), encoding="utf-8"
             )
+        # The local reviewer is a static file, with no network backend.
+        (stage / "review.html").write_bytes(
+            Path(__file__).with_name("offline_grading.html").read_bytes()
+        )
         (stage / "README.md").write_text(
             "# Независимая разметка Qwen-text rescue, top-30\n\n"
+            "Можно открыть review.html в локальном браузере, выбрать свой JSON,\n"
+            "оценивать клавишами 0-3 и сохранять копию reviewer_*_filled.json.\n"
+            "Формы также можно редактировать вручную. Данные не отправляются в сеть.\n\n"
             "Все формы ПОКА ПУСТЫЕ; модельные оценки не выдаются за человеческие.\n"
             "Рецензентам: открывайте только reviewer_A_cards.md или reviewer_B_cards.md\n"
             "и заполняйте копию своего reviewer_*_EMPTY.json. Рецензенты не должны\n"
