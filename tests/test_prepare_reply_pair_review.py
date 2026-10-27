@@ -113,3 +113,101 @@ def test_pair_selection_filters_inactive_media_before_review():
     for group in groups:
         assert group["baseline_ids"][0] in active
         assert group["shadow_ids"][0] in active
+
+
+def test_review_uses_motion_preview_for_real_multiframe_video(tmp_path):
+    """One moving WebM should animate; unrelated PNGs stay static."""
+    import shutil
+    import subprocess
+
+    import pytest
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg tools unavailable")
+
+    baseline, contrastive = example_data()
+    source_video = tmp_path / "motion.webm"
+    run = subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-y", "-v", "error", "-f", "lavfi",
+            "-i", "testsrc2=size=96x96:rate=12:duration=1",
+            "-c:v", "libvpx-vp9", "-an", str(source_video),
+        ],
+        capture_output=True, timeout=40, check=False,
+    )
+    if run.returncode != 0:
+        pytest.skip("VP9 encoder unavailable")
+
+    database = tmp_path / "db.sqlite"
+    with sqlite3.connect(database) as conn:
+        conn.execute(
+            "CREATE TABLE media_items("
+            "id INTEGER PRIMARY KEY, local_path TEXT, media_kind TEXT DEFAULT 'sticker',"
+            "is_installed INTEGER DEFAULT 1, is_favorite INTEGER DEFAULT 0,"
+            "is_recent INTEGER DEFAULT 0, is_saved_gif INTEGER DEFAULT 0)"
+        )
+        for media_id in [101, 102, 103, 201, 202, 203, 204, 205, 206]:
+            file = tmp_path / f"{media_id}.png"
+            Image.new("RGB", (40, 40), (media_id % 255, 10, 25)).save(file)
+            if media_id == 101:
+                file = source_video
+            conn.execute(
+                "INSERT INTO media_items(id,local_path) VALUES (?,?)",
+                (media_id, str(file)),
+            )
+    destination = tmp_path / "motion-packet"
+    prepare_packet(database, baseline, contrastive, TEMPLATE, destination, heldout=1)
+    data = json.loads((destination / "reviewer_A_EMPTY.json").read_text())
+    key = json.loads((destination / "private-selection-key.json").read_text())
+    source_by_code = {p["media_code"]: p["source_id"] for p in key["pairs"]}
+    video_items = [
+        item for query in data["queries"] for item in query["items"]
+        if source_by_code[item["media_code"]] == 101
+    ]
+    static_items = [
+        item for query in data["queries"] for item in query["items"]
+        if source_by_code[item["media_code"]] != 101
+    ]
+    assert len(video_items) == 4
+    assert all(item.get("animation", "").startswith("animations/M-") for item in video_items)
+    assert all("animation" not in item for item in static_items)
+    for item in video_items:
+        with Image.open(destination / item["animation"]) as animation:
+            assert animation.n_frames >= 2
+            animation.seek(0)
+            before = animation.convert("RGB").tobytes()
+            animation.seek(animation.n_frames - 1)
+            after = animation.convert("RGB").tobytes()
+            assert before != after
+        with Image.open(destination / item["image"]) as poster:
+            assert poster.size == (940, 470)
+
+
+def test_single_frame_webm_is_not_treated_as_motion(tmp_path):
+    import shutil
+    import subprocess
+
+    import pytest
+
+    from scripts.prepare_reply_pair_review import _media_frames, _pair_preview
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg tools unavailable")
+
+    video = tmp_path / "one-frame.webm"
+    result = subprocess.run(
+        ["ffmpeg", "-nostdin", "-y", "-v", "error", "-f", "lavfi",
+         "-i", "color=c=blue:s=96x96:r=30", "-frames:v", "1",
+         "-c:v", "libvpx-vp9", "-an", str(video)],
+        capture_output=True, timeout=40, check=False,
+    )
+    if result.returncode != 0:
+        pytest.skip("VP9 encoder unavailable")
+
+    frames = _media_frames(video, tmp_path, {})
+    assert len(frames) == 1
+    poster = tmp_path / "pair.png"
+    animation = tmp_path / "pair.webp"
+    assert not _pair_preview(frames, frames, poster, animation)
+    assert poster.is_file()
+    assert not animation.exists()

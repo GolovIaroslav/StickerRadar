@@ -10,9 +10,10 @@ const {pathToFileURL} = require("node:url");
 
 const [htmlFile, jsonFile] = process.argv.slice(2);
 if (!htmlFile || !jsonFile) throw Error("Usage: node smoke_offline_grader.cjs review.html reviewer_A_EMPTY.json");
-const expected = JSON.parse(fs.readFileSync(jsonFile, "utf8")).queries.reduce(
-  (count, query) => count + query.items.length, 0
-);
+const reviewData = JSON.parse(fs.readFileSync(jsonFile, "utf8"));
+const reviewItems = reviewData.queries.flatMap(query => query.items);
+const expected = reviewItems.length;
+const motionIndex = reviewItems.findIndex(item => item.animation);
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), "sr-offline-review-smoke-"));
 const chrome = spawn("/usr/bin/chromium", [
   "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
@@ -77,7 +78,7 @@ async function run() {
   assert.match(await evaluate("document.getElementById('status').textContent"), /Choose your reviewer/);
   assert.equal(await evaluate("document.getElementById('save').disabled"), true);
   const root = await devtools("DOM.getDocument");
-  const fileNode = await devtools("DOM.querySelector", {
+  let fileNode = await devtools("DOM.querySelector", {
     nodeId: root.root.nodeId, selector: "#sourceFile",
   });
   if (!fileNode.nodeId) throw Error("File input missing");
@@ -141,6 +142,49 @@ async function run() {
   await waitUntil(async () => (await evaluate("document.getElementById('progress').value")) === Math.min(2, expected));
   assert.equal(await evaluate("document.getElementById('position').textContent"),
                "Image " + Math.min(3, expected) + " of " + expected);
+  if (motionIndex >= 0) {
+    for (let i = 0; i < expected; i++) {
+      await evaluate("document.getElementById('previous').click()");
+    }
+    for (let i = 0; i < motionIndex; i++) {
+      await evaluate("document.getElementById('next').click()");
+    }
+    const expectedMotion = reviewItems[motionIndex];
+    assert.equal(await evaluate("document.getElementById('motionToggle').hidden"), false);
+    assert.equal(await evaluate("document.getElementById('mediaPreview').getAttribute('src')"), expectedMotion.animation);
+    await waitUntil(async () => (await evaluate("document.getElementById('mediaPreview').naturalWidth")) > 0);
+    await evaluate("document.getElementById('motionToggle').click()");
+    assert.equal(await evaluate("document.getElementById('mediaPreview').getAttribute('src')"), expectedMotion.image);
+    assert.equal(await evaluate("document.getElementById('motionToggle').getAttribute('aria-pressed')"), "false");
+    await evaluate("document.getElementById('motionToggle').click()");
+    assert.equal(await evaluate("document.getElementById('mediaPreview').getAttribute('src')"), expectedMotion.animation);
+
+    // Reduced-motion users start from the still poster, with opt-in playback.
+    await devtools("Emulation.setEmulatedMedia", {
+      features: [{name: "prefers-reduced-motion", value: "reduce"}],
+    });
+    await devtools("Page.reload", {ignoreCache: true});
+    await waitUntil(async () => (await evaluate("document.readyState")) === "complete");
+    const refreshed = await devtools("DOM.getDocument");
+    fileNode = await devtools("DOM.querySelector", {
+      nodeId: refreshed.root.nodeId, selector: "#sourceFile",
+    });
+    await devtools("DOM.setFileInputFiles", {nodeId: fileNode.nodeId, files: [download]});
+    await evaluate("document.getElementById('sourceFile').dispatchEvent(new Event('change',{bubbles:true}))");
+    await waitUntil(async () => (await evaluate(
+      "document.getElementById('review').hidden === false"
+    )) === true);
+    for (let i = 0; i < expected; i++) {
+      await evaluate("document.getElementById('previous').click()");
+    }
+    for (let i = 0; i < motionIndex; i++) {
+      await evaluate("document.getElementById('next').click()");
+    }
+    assert.equal(await evaluate("document.getElementById('mediaPreview').getAttribute('src')"), expectedMotion.image);
+    assert.equal(await evaluate("document.getElementById('motionToggle').getAttribute('aria-pressed')"), "false");
+    await evaluate("document.getElementById('motionToggle').click()");
+    assert.equal(await evaluate("document.getElementById('mediaPreview').getAttribute('src')"), expectedMotion.animation);
+  }
   const malicious = JSON.parse(fs.readFileSync(jsonFile, "utf8"));
   malicious.queries[0].items[0].image = "https://example.net/private.png";
   const badfile = path.join(profile, "bad-review.json");
@@ -149,7 +193,19 @@ async function run() {
   await evaluate("document.getElementById('sourceFile').dispatchEvent(new Event('change',{bubbles:true}))");
   await waitUntil(async () => (await evaluate("document.getElementById('status').classList.contains('error')")) === true);
   assert.equal(await evaluate("document.getElementById('progress').value"), Math.min(2, expected));
-  console.log("PASS: " + expected + " images load; mouse/keyboard rate, export & resume, hostile URL rejected, mobile fits");
+  if (motionIndex >= 0) {
+    const injected = JSON.parse(fs.readFileSync(jsonFile, "utf8"));
+    injected.queries[0].items[0].animation = "https://example.net/leak.webp";
+    const injectedFile = path.join(profile, "bad-motion.json");
+    fs.writeFileSync(injectedFile, JSON.stringify(injected));
+    await devtools("DOM.setFileInputFiles", {nodeId: fileNode.nodeId, files: [injectedFile]});
+    await evaluate("document.getElementById('sourceFile').dispatchEvent(new Event('change',{bubbles:true}))");
+    await waitUntil(async () => (await evaluate(
+      "document.getElementById('status').classList.contains('error')"
+    )) === true);
+  }
+  console.log("PASS: " + expected + " images; mouse/keyboard rating, export/resume, " +
+    "local-path validation, mobile fits, motion candidates: " + (motionIndex >= 0));
 }
 
 run().then(

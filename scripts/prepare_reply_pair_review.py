@@ -10,13 +10,14 @@ import hashlib
 import json
 import random
 import sqlite3
+import subprocess
 import tempfile
 from contextlib import closing
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from scripts.generate_caption_shadow import make_image
+from scripts.generate_caption_shadow import composite, sampled_tgs
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "scripts" / "offline_grading.html"
@@ -67,29 +68,95 @@ def select_pairs(baseline: dict, contrastive: dict, *,
     return output
 
 
-def _thumbnail(path: Path, tmp: Path, cache: dict) -> Image.Image:
+def _media_frames(path: Path, temp: Path, cache: dict[Path, list[Image.Image]]) -> list[Image.Image]:
+    """Decode up to 12 evenly spaced frames. WebM timestamps may be misleading."""
     if path not in cache:
-        result = tmp / f"media-{len(cache):03d}.png"
-        make_image(path, result)
-        with Image.open(result) as im:
-            cache[path] = ImageOps.contain(
-                im.convert("RGB"), (440, 385), Image.Resampling.LANCZOS,
-            ).copy()
+        images: list[Image.Image] = []
+        suffix = path.suffix.lower()
+        if suffix in (".webm", ".mp4"):
+            out = temp / f"video-{len(cache):03d}"
+            out.mkdir()
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-count_frames", "-select_streams",
+                 "v:0", "-show_entries", "stream=nb_read_frames", "-of",
+                 "default=noprint_wrappers=1:nokey=1", str(path)],
+                capture_output=True, text=True, timeout=20, check=False,
+            )
+            try:
+                total = int(probe.stdout.strip())
+            except ValueError:
+                total = 0
+            stride = max(1, round((total - 1) / 11)) if total > 1 else 1
+            command = [
+                "ffmpeg", "-nostdin", "-v", "error", "-threads", "2",
+                "-i", str(path), "-vf",
+                f"select='not(mod(n,{stride}))',scale=440:385:force_original_aspect_ratio=decrease",
+                "-fps_mode", "passthrough", "-frames:v", "12",
+                str(out / "frame-%03d.png"),
+            ]
+            processed = subprocess.run(command, capture_output=True, timeout=45, check=False)
+            filenames = sorted(out.glob("frame-*.png"))
+            if processed.returncode or not filenames:
+                raise ValueError(f"Cannot decode video preview: {path.name}")
+            for frame in filenames:
+                with Image.open(frame) as image:
+                    images.append(ImageOps.contain(composite(image), (440, 385)).copy())
+        elif suffix == ".tgs":
+            out = temp / f"tgs-{len(cache):03d}"
+            out.mkdir()
+            for frame in sampled_tgs(path, out):
+                with Image.open(frame) as image:
+                    images.append(ImageOps.contain(composite(image), (440, 385)).copy())
+        else:
+            with Image.open(path) as image:
+                count = max(1, getattr(image, "n_frames", 1))
+                indexes = sorted({round(i * (count - 1) / min(count - 1, 11))
+                                  for i in range(min(count, 12))}) if count > 1 else [0]
+                for index in indexes:
+                    image.seek(index)
+                    images.append(ImageOps.contain(composite(image), (440, 385)).copy())
+        if not images:
+            raise ValueError(f"No readable frames for {path.name}")
+        # Some short WebM stickers contain one actual frame despite a video flag.
+        # Repeated identical frames are not presented as motion.
+        first = images[0].tobytes()
+        cache[path] = images if any(f.tobytes() != first for f in images[1:]) else images[:1]
     return cache[path]
 
 
-def _pair_png(left: Image.Image, right: Image.Image, target: Path) -> None:
+def _pair_canvas(left: Image.Image, right: Image.Image) -> Image.Image:
     canvas = Image.new("RGB", (940, 470), "#ffffff")
     draw = ImageDraw.Draw(canvas)
     try:
-        font = ImageFont.truetype("DejaVuSans.ttf", 23)
+        font = ImageFont.truetype("/usr/share/fonts/noto/NotoSans-Regular.ttf", 23)
+        labels = ("ВХОД", "ОТВЕТ")
     except OSError:
         font = ImageFont.load_default()
-    for x, title, image in ((14, "ВХОД", left), (484, "ОТВЕТ", right)):
+        labels = ("SOURCE", "REPLY")
+    for x, label, frame in ((14, labels[0], left), (484, labels[1], right)):
         draw.rectangle((x, 52, x + 442, 451), fill="#f1f2f3", outline="#68757b", width=2)
-        draw.text((x + 10, 12), title, font=font, fill="#162329")
-        canvas.paste(image, (x + (442 - image.width) // 2, 52 + (399 - image.height) // 2))
-    canvas.save(target, optimize=True)
+        draw.text((x + 10, 12), label, font=font, fill="#162329")
+        canvas.paste(frame, (x + (442 - frame.width) // 2, 52 + (399 - frame.height) // 2))
+    return canvas
+
+
+def _pair_preview(left: list[Image.Image], right: list[Image.Image],
+                  still: Path, motion: Path) -> bool:
+    """Always save a poster; save an animated WebP only when content moves."""
+    _pair_canvas(left[0], right[0]).save(still, optimize=True)
+    count = max(len(left), len(right))
+    if count == 1:
+        return False
+    frames = [
+        _pair_canvas(left[min(len(left) - 1, i * len(left) // count)],
+                     right[min(len(right) - 1, i * len(right) // count)])
+        for i in range(count)
+    ]
+    frames[0].save(
+        motion, format="WEBP", save_all=True, append_images=frames[1:],
+        duration=160, loop=0, quality=78, method=3,
+    )
+    return True
 
 
 def prepare_packet(db_path: Path, baseline: dict, contrastive: dict,
@@ -115,6 +182,8 @@ def prepare_packet(db_path: Path, baseline: dict, contrastive: dict,
     output_dir.mkdir(parents=True, exist_ok=False)
     images = output_dir / "images"
     images.mkdir()
+    animations = output_dir / "animations"
+    animations.mkdir()
     conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only=ON")
@@ -139,7 +208,7 @@ def prepare_packet(db_path: Path, baseline: dict, contrastive: dict,
             counter = 0
             for source_index, group in enumerate(selected, 1):
                 source = group["source_id"]
-                left = _thumbnail(media_path(source), tmp, cache)
+                left = _media_frames(media_path(source), tmp, cache)
                 items = []
                 for reply in group["candidate_ids"]:
                     counter += 1
@@ -147,9 +216,14 @@ def prepare_packet(db_path: Path, baseline: dict, contrastive: dict,
                         f"{seed}:{source}:{reply}:{counter}".encode(),
                     ).hexdigest()[:8]
                     code = f"M-{counter:03d}-{digest}"
-                    _pair_png(left, _thumbnail(media_path(reply), tmp, cache),
-                              images / f"{code}.png")
-                    items.append({"media_code": code, "image": f"images/{code}.png", "grade": None})
+                    animated = _pair_preview(
+                        left, _media_frames(media_path(reply), tmp, cache),
+                        images / f"{code}.png", animations / f"{code}.webp",
+                    )
+                    item = {"media_code": code, "image": f"images/{code}.png", "grade": None}
+                    if animated:
+                        item["animation"] = f"animations/{code}.webp"
+                    items.append(item)
                     key.append({
                         "media_code": code, "source_id": source, "reply_id": reply,
                         "source_kind": group["source_kind"],

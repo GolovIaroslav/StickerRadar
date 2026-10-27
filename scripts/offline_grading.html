@@ -46,6 +46,7 @@
   .photo { display: grid; place-items: center; background: #f1f2f2; border: 1px solid var(--line);
            min-height: 230px; padding: 15px; }
   .photo img { max-width: 100%; max-height: min(55vh, 570px); object-fit: contain; }
+  #motionToggle { margin-top: 10px; }
   .meta { display: flex; justify-content: space-between; flex-wrap: wrap;
           gap: 8px; margin: 12px 0 18px; color: var(--muted); font-size: 14px; }
   fieldset { border: 0; margin: 0; padding: 0; }
@@ -96,6 +97,7 @@
     <p id="queryMeta" class="querymeta"></p>
     <h2 id="queryText"></h2>
     <div class="photo"><img id="mediaPreview" alt="Media to assess for the current search query"></div>
+    <button id="motionToggle" type="button" class="secondary" aria-pressed="false" hidden>Воспроизвести движение</button>
     <div class="meta"><span id="mediaCode"></span><span id="position"></span></div>
     <fieldset>
       <legend>How relevant is this image to the search query?</legend>
@@ -119,6 +121,8 @@
   "use strict";
   const $ = id => document.getElementById(id);
   const mediaPattern = /^images\/(M-[0-9]{3}-(?:[0-9a-f]{8}|[0-9a-f]{12}))\.png$/;
+  const motionPattern = /^animations\/(M-[0-9]{3}-(?:[0-9a-f]{8}|[0-9a-f]{12}))\.webp$/;
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   let documentData = null;
   let entries = [];
   let index = 0;
@@ -144,7 +148,11 @@
     $("queryText").textContent = entry.query.query;
     $("mediaCode").textContent = item.media_code;
     $("position").textContent = "Image " + (index + 1) + " of " + entries.length;
-    $("mediaPreview").src = item.image;
+    const plays = Boolean(item.animation) && !reduceMotion;
+    $("motionToggle").hidden = !item.animation;
+    $("motionToggle").setAttribute("aria-pressed", String(plays));
+    $("motionToggle").textContent = plays ? "Остановить движение" : "Воспроизвести движение";
+    $("mediaPreview").src = plays ? item.animation : item.image;
     $("progress").max = entries.length;
     $("progress").value = completeCount();
     $("progressLabel").textContent = completeCount() + " / " + entries.length + " graded";
@@ -176,7 +184,10 @@
       const codes = new Set();
       for (const item of query.items) {
         const match = typeof item.image === "string" ? mediaPattern.exec(item.image) : null;
-        if (!match || item.media_code !== match[1] || codes.has(item.media_code) ||
+        const moving = item.animation === undefined ? null :
+          (typeof item.animation === "string" ? motionPattern.exec(item.animation) : null);
+        if ((item.animation !== undefined && (!moving || moving[1] !== item.media_code)) ||
+            !match || item.media_code !== match[1] || codes.has(item.media_code) ||
             (item.grade !== null && ![0, 1, 2, 3].includes(item.grade))) {
           throw new Error("Invalid media code, path or grade. File not loaded.");
         }
@@ -237,7 +248,24 @@
       " grades. Confirm reviewer_" + documentData.reviewer + "_filled.json was saved.");
   }
   $("mediaPreview").addEventListener("error", () => {
+    const item = entries[index]?.item;
+    if (item?.animation && $("mediaPreview").getAttribute("src") === item.animation) {
+      $("mediaPreview").src = item.image;
+      $("motionToggle").setAttribute("aria-pressed", "false");
+      $("motionToggle").textContent = "Воспроизвести движение";
+      announce("Анимация не загрузилась; показан статичный кадр.", true);
+      return;
+    }
     announce("Preview not found. Keep review.html beside the images folder.", true);
+  });
+  $("motionToggle").addEventListener("click", () => {
+    if (!documentData) return;
+    const item = entries[index].item;
+    if (!item.animation) return;
+    const plays = $("motionToggle").getAttribute("aria-pressed") !== "true";
+    $("mediaPreview").src = plays ? item.animation : item.image;
+    $("motionToggle").setAttribute("aria-pressed", String(plays));
+    $("motionToggle").textContent = plays ? "Остановить движение" : "Воспроизвести движение";
   });
   $("sourceFile").addEventListener("change", e => loadFile(e.target.files[0]));
   $("save").addEventListener("click", exportJSON);
