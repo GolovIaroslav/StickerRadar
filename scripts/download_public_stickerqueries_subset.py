@@ -22,18 +22,50 @@ SIGNATURE = {"png": b"\x89PNG\r\n\x1a\n", "gif": b"GIF", "webm": b"\x1a\x45\xdf\
 
 
 def verify_sample(sample: dict) -> list[dict]:
-    if sample.get("study") != "public-stickerqueries-human-english-target-retrieval-v1":
+    """Validate either the original pilot or a fully frozen larger gallery."""
+    study = sample.get("study")
+    if study == "public-stickerqueries-human-english-target-retrieval-v1":
+        items = sample.get("items")
+        if not isinstance(items, list) or len(items) != 48 or sample.get("selected_queries") != 96:
+            raise ValueError("Unexpected or modified pilot selection")
+    elif study == "public-stickerqueries-unseen-gallery-growth-v1":
+        targets, distractors = sample.get("targets"), sample.get("distractors")
+        if (not isinstance(targets, list) or len(targets) != 48
+                or not isinstance(distractors, list) or len(distractors) != 96
+                or sample.get("queries") != 96 or sample.get("gallery_sizes") != [48, 96, 144]):
+            raise ValueError("Unexpected gallery membership")
+        from scripts.prepare_public_gallery_stress import REVISION, SOURCE_SHA256
+        if sample.get("revision") != REVISION or sample.get("source_sha256") != SOURCE_SHA256:
+            raise ValueError("Gallery dataset fingerprint changed")
+        if len(set(sample.get("excluded_previous_pilot", []))) != 48:
+            raise ValueError("Previous pilot exclusion set is missing")
+        for fmt in SIGNATURE:
+            if (sum(x.get("format") == fmt for x in targets) != 16
+                    or sum(x.get("format") == fmt for x in distractors[:48]) != 16
+                    or sum(x.get("format") == fmt for x in distractors) != 32):
+                raise ValueError("Gallery format strata changed")
+        if any("queries" in row for row in distractors):
+            raise ValueError("Distractors must not be turned into search queries")
+        items = targets + distractors
+        if set(sample["excluded_previous_pilot"]) & {x["sticker_id"] for x in items}:
+            raise ValueError("Gallery reuses earlier public pilot image")
+    else:
         raise ValueError("Wrong frozen study")
-    items = sample.get("items")
-    if not isinstance(items, list) or len(items) != 48 or sample.get("selected_queries") != 96:
-        raise ValueError("Unexpected or modified selection")
     ids = set()
     for item in items:
         name, fmt = item["sticker_id"], item["format"]
         if not re.fullmatch(r"[0-9]{10,22}\.(png|gif|webm)", name) or fmt != name.rsplit(".", 1)[-1]:
             raise ValueError("Unsafe public asset path")
-        if name in ids or len(item.get("queries", [])) != 2:
-            raise ValueError("Nonunique or incomplete selected media")
+        if name in ids:
+            raise ValueError("Duplicate public media")
+        if study == "public-stickerqueries-human-english-target-retrieval-v1":
+            valid_queries = len(item.get("queries", [])) == 2
+        else:
+            valid_queries = ("queries" not in item or
+                             len(item["queries"]) == 2 and
+                             all(isinstance(q, str) and q.strip() for q in item["queries"]))
+        if not valid_queries:
+            raise ValueError("incomplete frozen query labels")
         ids.add(name)
     return items
 
@@ -50,7 +82,7 @@ def download(sample_file: Path, output: Path, fetch=fetch_asset) -> dict:
     raw_sample = sample_file.read_bytes()
     sample = json.loads(raw_sample)
     items = verify_sample(sample)
-    revision = sample["source_revision"]
+    revision = sample.get("source_revision", sample.get("revision"))
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Upstream dataset revision must be a full SHA")
     if sample["source"] != "metchee/sticker-queries":

@@ -67,3 +67,28 @@ def test_sample_has_no_path_escape_or_missing_queries():
     doc["items"][3]["queries"] = ["one"]
     with pytest.raises(ValueError, match="incomplete"):
         verify_sample(doc)
+
+
+
+def test_large_public_gallery_supported_without_changing_pilot_schema(tmp_path):
+    from scripts.download_public_stickerqueries_subset import verify_sample
+    from scripts.prepare_public_gallery_stress import REVISION, SOURCE_SHA256
+    def item(i, fmt, target):
+        record = {"sticker_id": f"{101000000000+i}.{fmt}", "format": fmt}
+        if target:
+            record["queries"] = [f"query one {i}", f"query two {i}"]
+        return record
+    targets = [item(i,fmt,True) for fmt,n in (("png",0),("gif",16),("webm",32)) for i in range(n,n+16)]
+    distractors = [item(i,fmt,False) for fmt,n in (("png",48),("gif",80),("webm",112)) for i in range(n,n+32)]
+    mid = [x for fmt in ("png","gif","webm") for x in [row for row in distractors if row["format"]==fmt][:16]]
+    rest = [x for fmt in ("png","gif","webm") for x in [row for row in distractors if row["format"]==fmt][16:]]
+    doc = {"study":"public-stickerqueries-unseen-gallery-growth-v1",
+           "source":"metchee/sticker-queries",
+           "revision":REVISION,"source_sha256":SOURCE_SHA256,
+           "excluded_previous_pilot":[f"{200000000000+i}.png" for i in range(48)],
+           "gallery_sizes":[48,96,144],"queries":96,
+           "targets":targets,"distractors":mid+rest}
+    assert len(verify_sample(doc))==144
+    doc["distractors"][0]["queries"]=["bad","leak"]
+    with pytest.raises(ValueError,match="Distractors"):
+        verify_sample(doc)

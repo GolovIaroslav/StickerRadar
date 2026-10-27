@@ -26,7 +26,7 @@ def prepare(sample_path: Path, assets: Path, output: Path, extract_fn) -> dict:
     selected = verify_sample(sample)
     downloaded = json.loads((assets / "files_manifest.json").read_text())
     if (downloaded["sample_sha256"] != hashlib.sha256(source).hexdigest()
-            or downloaded["upstream_revision"] != sample["source_revision"]):
+            or downloaded["upstream_revision"] != sample.get("source_revision", sample.get("revision"))):
         raise ValueError("Public media does not match frozen queries")
     known = {row["sticker_id"]: row for row in downloaded["files"]}
     if set(known) != {row["sticker_id"] for row in selected}:
