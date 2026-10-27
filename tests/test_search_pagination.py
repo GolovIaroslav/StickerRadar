@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import replace
-
 from app.search import SearchResult
 from app.sender import select_sendable_page
 
@@ -63,3 +61,30 @@ def test_next_page_uses_candidate_cursor_not_number_successfully_sent():
     assert [item.media_id for item in first] == list(range(7, 17))
     assert [item.media_id for item in second] == list(range(17, 27))
     assert next_cursor == 26
+
+
+def test_text_page_allows_three_relevant_stickers_from_one_pack():
+    results = [
+        _result(1348, "GXPNEPMHST"),
+        _result(1360, "GXPNEPMHST"),
+        _result(1340, "GXPNEPMHST"),
+        _result(1341, "GXPNEPMHST"),
+        _result(4000, "another-pack"),
+    ]
+    page, cursor = select_sendable_page(
+        results, cursor=0, page_size=4,
+        recent_media_ids=set(), recent_packs=set(),
+        max_per_pack=3,
+    )
+    assert [r.media_id for r in page] == [1348, 1360, 1340, 4000]
+    assert cursor == 5
+
+
+def test_default_page_pack_cap_stays_one_for_reply_safety():
+    items = [_result(1, "same"), _result(2, "same"), _result(3, "other")]
+    page, cursor = select_sendable_page(
+        items, cursor=0, page_size=3,
+        recent_media_ids=set(), recent_packs=set(),
+    )
+    assert [r.media_id for r in page] == [1, 3]
+    assert cursor == 3

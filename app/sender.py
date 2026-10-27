@@ -202,6 +202,7 @@ def select_sendable_page(
     page_size: int,
     recent_media_ids: set[int],
     recent_packs: set[str],
+    max_per_pack: int = 1,
 ) -> tuple[list[SearchResult], int]:
     """Select one page and return the next cursor over *candidates consumed*.
 
@@ -209,9 +210,11 @@ def select_sendable_page(
     filtering can skip candidates, so the next page would repeat earlier
     candidates.  The cursor therefore advances for every inspected result.
     """
+    if max_per_pack < 1:
+        raise ValueError("max_per_pack must be positive")
     page: list[SearchResult] = []
     seen_ids: set[int] = set()
-    seen_packs: set[str] = set()
+    seen_packs: dict[str, int] = {}
     index = max(0, cursor)
     while index < len(results) and len(page) < page_size:
         result = results[index]
@@ -219,12 +222,12 @@ def select_sendable_page(
         pack = result.set_short_name or ""
         if result.media_id in recent_media_ids or result.media_id in seen_ids:
             continue
-        if pack and (pack in recent_packs or pack in seen_packs):
+        if pack and (pack in recent_packs or seen_packs.get(pack, 0) >= max_per_pack):
             continue
         page.append(result)
         seen_ids.add(result.media_id)
         if pack:
-            seen_packs.add(pack)
+            seen_packs[pack] = seen_packs.get(pack, 0) + 1
     return page, index
 
 
@@ -236,6 +239,7 @@ async def send_results(
     *,
     exclude_recent: bool = True,
     diagnostics: DeliveryDiagnostics | None = None,
+    max_per_pack: int = 1,
 ) -> int:
     """
     Send all results with optional inter-message delay.
@@ -243,11 +247,13 @@ async def send_results(
     """
     if delay_ms is None:
         delay_ms = config.BOT_SEND_DELAY_MS
+    if max_per_pack < 1:
+        raise ValueError("max_per_pack must be positive")
 
     recent_ids = db.recent_sent_media(chat_id) if exclude_recent else set()
     recent_packs = db.recent_sent_packs(chat_id) if exclude_recent else set()
     seen_ids: set[int] = set()
-    seen_packs: set[str] = set()
+    seen_packs: dict[str, int] = {}
     sent = 0
     for result in results:
         pack = result.set_short_name or ""
@@ -255,7 +261,9 @@ async def send_results(
             if diagnostics is not None:
                 diagnostics.skipped_history += 1
             continue
-        if result.media_id in seen_ids or (pack and pack in seen_packs):
+        if result.media_id in seen_ids or (
+            pack and seen_packs.get(pack, 0) >= max_per_pack
+        ):
             if diagnostics is not None:
                 diagnostics.skipped_duplicate += 1
             continue
@@ -272,7 +280,7 @@ async def send_results(
         if ok:
             seen_ids.add(result.media_id)
             if pack:
-                seen_packs.add(pack)
+                seen_packs[pack] = seen_packs.get(pack, 0) + 1
             sent += 1
             try:
                 db.record_sent_media(chat_id, result.media_id)

@@ -570,10 +570,11 @@ async def _send_query_page(
             page_size=page_size - sent_total,
             recent_media_ids=recent_ids,
             recent_packs=recent_packs,
+            max_per_pack=3,
         )
         if batch:
             sent_now = await send_results(
-                bot, chat_id, batch, exclude_recent=False
+                bot, chat_id, batch, exclude_recent=False, max_per_pack=3,
             )
             sent_total += sent_now
             if sent_now == 0:

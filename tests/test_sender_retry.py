@@ -308,3 +308,52 @@ async def test_successful_delivery_counts_once_if_history_write_fails(
     assert diagnostics.attempted == 1
     assert diagnostics.persistence_failures == 1
     assert diagnostics.failures == {}
+
+
+@pytest.mark.asyncio
+async def test_sender_can_deliver_three_from_one_pack_for_text_search(monkeypatch):
+    from app import sender
+
+    items = [
+        SimpleNamespace(media_id=mid, set_short_name="GXPNEPMHST")
+        for mid in [1348, 1360, 1340, 1341]
+    ]
+    delivered = []
+    history = []
+
+    async def fake_send(_bot, _chat_id, result):
+        delivered.append(result.media_id)
+        return True
+
+    monkeypatch.setattr(sender, "send_result", fake_send)
+    monkeypatch.setattr(sender.db, "record_sent_media", lambda _chat, mid: history.append(mid))
+    sent = await sender.send_results(
+        object(), 100, items, delay_ms=0,
+        exclude_recent=False, max_per_pack=3,
+    )
+    assert sent == 3
+    assert delivered == [1348, 1360, 1340]
+    assert history == delivered
+
+
+@pytest.mark.asyncio
+async def test_sender_reply_default_still_limits_one_per_pack(monkeypatch):
+    from app import sender
+
+    items = [
+        SimpleNamespace(media_id=mid, set_short_name="same")
+        for mid in [111, 112, 113]
+    ]
+    delivered = []
+
+    async def fake_send(_bot, _chat_id, result):
+        delivered.append(result.media_id)
+        return True
+
+    monkeypatch.setattr(sender, "send_result", fake_send)
+    monkeypatch.setattr(sender.db, "record_sent_media", lambda *_: None)
+    sent = await sender.send_results(
+        object(), 100, items, delay_ms=0, exclude_recent=False,
+    )
+    assert sent == 1
+    assert delivered == [111]

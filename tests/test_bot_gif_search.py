@@ -30,7 +30,7 @@ async def test_gif_search_stays_scoped_through_more_pages(monkeypatch):
         calls.append((query, top_k, media_kind, active_only))
         return all_results[:top_k]
 
-    async def fake_send(_bot, _chat, batch, *, exclude_recent):
+    async def fake_send(_bot, _chat, batch, *, exclude_recent, max_per_pack=1):
         assert exclude_recent is False
         assert all(result.media_kind == "gif" for result in batch)
         return len(batch)
@@ -66,7 +66,7 @@ async def test_unscoped_bot_search_excludes_removed_media(monkeypatch):
             SimpleNamespace(media_id=3, set_short_name=None, media_kind="gif")
         ]
 
-    async def fake_send(_bot, _chat, batch, *, exclude_recent):
+    async def fake_send(_bot, _chat, batch, *, exclude_recent, max_per_pack=1):
         assert [item.media_id for item in batch] == [1, 2]
         return len(batch)
 
@@ -93,7 +93,7 @@ async def test_exactly_one_full_page_does_not_offer_empty_more(monkeypatch):
         assert query == "cat" and media_kind == "gif" and active_only
         return results[:limit]
 
-    async def fake_send(_bot, _chat, batch, *, exclude_recent):
+    async def fake_send(_bot, _chat, batch, *, exclude_recent, max_per_pack=1):
         return len(batch)
 
     monkeypatch.setattr(search, "search", fake_search)
@@ -119,7 +119,7 @@ async def test_total_send_failure_does_not_scan_entire_index(monkeypatch):
             raise AssertionError("Unbounded scan while Telegram sends fail")
         return many[:limit]
 
-    async def fail_send(_bot, _chat, batch, *, exclude_recent):
+    async def fail_send(_bot, _chat, batch, *, exclude_recent, max_per_pack=1):
         return 0
 
     monkeypatch.setattr(search, "search", fake_search)
@@ -145,7 +145,7 @@ async def test_partial_send_uses_remaining_candidate_without_fake_more(monkeypat
         requested.append(limit)
         return results[:limit]
 
-    async def fake_send(_bot, _chat, batch, *, exclude_recent):
+    async def fake_send(_bot, _chat, batch, *, exclude_recent, max_per_pack=1):
         batches.append([result.media_id for result in batch])
         return 1
 
@@ -249,3 +249,36 @@ async def test_aiogram_dispatch_routes_gif_sticker_and_plain_text(monkeypatch):
         assert len(routed) == 3
     finally:
         await telegram_bot.session.close()
+
+
+@pytest.mark.asyncio
+async def test_text_search_does_not_discard_top_three_from_one_pack(monkeypatch):
+    from app import bot, config, search, sender
+
+    monkeypatch.setattr(config, "TOP_K", 3)
+    pack = "GXPNEPMHST_by_stikeri_stikeri_bot"
+    results = [
+        SimpleNamespace(media_id=1348, set_short_name=pack, media_kind="sticker"),
+        SimpleNamespace(media_id=1360, set_short_name=pack, media_kind="sticker"),
+        SimpleNamespace(media_id=1340, set_short_name=pack, media_kind="sticker"),
+        SimpleNamespace(media_id=871, set_short_name="other", media_kind="sticker"),
+    ]
+    batches = []
+
+    def fake_search(query, limit, *, media_kind=None, active_only=False):
+        assert query == "африканец качок" and active_only
+        return results[:limit]
+
+    async def fake_send(_bot, _chat, batch, *, exclude_recent, max_per_pack=1):
+        assert exclude_recent is False
+        assert max_per_pack == 3
+        batches.append([r.media_id for r in batch])
+        return len(batch)
+
+    monkeypatch.setattr(search, "search", fake_search)
+    monkeypatch.setattr(sender, "send_results", fake_send)
+    sent, cursor, more = await bot._send_query_page(
+        object(), 42, "африканец качок",
+    )
+    assert sent == 3 and cursor == 3 and more is True
+    assert batches == [[1348, 1360, 1340]]
