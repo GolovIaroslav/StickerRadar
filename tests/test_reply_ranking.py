@@ -90,3 +90,52 @@ def test_reply_ranking_keeps_one_result_per_pack(monkeypatch):
     )
 
     assert [item.media_id for item in results] == [1, 3]
+
+
+
+def test_reply_dialogue_signal_rewards_answer_not_repeated_or_unrelated_text():
+    from app.replies import _dialogue_context_bonus
+
+    assert _dialogue_context_bonus(
+        "мне плохо", "те плохо ебнись об стенку и станет хорошо"
+    ) > 0.10
+    assert _dialogue_context_bonus(
+        "я устал", "ты устал? иди лучше отдохни"
+    ) > 0.10
+    assert _dialogue_context_bonus("мне плохо", "мне плохо") == 0
+    assert _dialogue_context_bonus("мне плохо", "девушка плохо закрыла дверь") == 0
+    assert _dialogue_context_bonus("мне плохо", "ты плохошутишь одумайся") == 0
+    assert _dialogue_context_bonus("WHY ARE YOU WHITE", "I am white") == 0
+
+
+def test_reply_context_reorders_direct_answer_ahead_of_generic_reaction(monkeypatch):
+    from app import replies, search
+
+    meta = {
+        1: {**_meta(1, "generic"), "ocr_text": "прикольно"},
+        2: {**_meta(2, "response"), "ocr_text": "те плохо? поправляйся, дуралей"},
+        3: {**_meta(3, "duplicate"), "ocr_text": "мне плохо"},
+    }
+    cache = search._EmbedCache(
+        count=3, text_count=0,
+        media_ids=[1, 2, 3],
+        vecs=np.array([[0.1, 0.99], [0.2, 0.96], [1.0, 0.0]], dtype=np.float32),
+        text_media_ids=[], text_vecs=np.empty((0, 0), dtype=np.float32), meta=meta,
+    )
+
+    class FakeEmbedder:
+        model_name = "test"
+
+        def embed_texts(self, prompts):
+            return np.array(
+                [[1.0, 0.0] if "грусть плач" in prompt else [0.0, 1.0]
+                 for prompt in prompts], dtype=np.float32,
+            )
+
+    monkeypatch.setattr(replies, "_get_embedder", FakeEmbedder)
+    monkeypatch.setattr(replies, "_load", lambda _: cache)
+    hits = replies.rank_reply_candidates(
+        image_vectors=[np.array([1.0, 0.0], dtype=np.float32)],
+        ocr_text="мне плохо", top_k=3,
+    )
+    assert [h.media_id for h in hits][:2] == [2, 1]

@@ -11,7 +11,15 @@ from collections.abc import Sequence
 
 import numpy as np
 
-from app.search import SearchResult, _EmbedCache, _get_embedder, _load
+from app.search import (
+    SearchResult,
+    _EmbedCache,
+    _get_embedder,
+    _load,
+    _ocr_caption,
+    _ocr_normalized_line,
+    _ocr_tokens,
+)
 
 # (what the inbound media expresses, a strong reply direction).  These are
 # short retrieval prompts, not generated reply text: all sent media comes from
@@ -25,6 +33,27 @@ _RESPONSE_PROFILES: tuple[tuple[str, str], ...] = (
     ("флирт любовь романтика", "дерзкий флирт уверенный смешной ответ"),
 )
 _GENERIC_REPLY = "смешная сильная ответная реакция сарказм уверенный подкол"
+
+_FIRST_PERSON = {"я", "мне", "меня", "мой", "моя", "мое", "мы", "i", "me", "my"}
+_SECOND_PERSON = {"ты", "те", "тебе", "тебя", "вы", "вам", "you", "your"}
+
+
+def _dialogue_context_bonus(source: str, reply: str) -> float:
+    """Small topical bonus for a direct response to a first-person statement."""
+    if not source or not reply:
+        return 0.0
+    source_words = set(_ocr_normalized_line(source).split())
+    if not source_words.intersection(_FIRST_PERSON):
+        return 0.0
+    topics = set(_ocr_tokens(source))
+    if not topics:
+        return 0.0
+    reply_words = _ocr_normalized_line(reply).split()
+    if len(reply_words) < len(source_words) + 2:
+        return 0.0
+    if not set(reply_words[:4]).intersection(_SECOND_PERSON):
+        return 0.0
+    return 0.15 * len(topics.intersection(_ocr_tokens(reply))) / len(topics)
 
 
 def _best_by_media(media_ids: Sequence[int], scores: np.ndarray) -> dict[int, float]:
@@ -130,6 +159,7 @@ def rank_reply_candidates(
         image_duplicate = source_image.get(media_id, 0.0)
         text_duplicate = source_text.get(media_id, 0.0)
         score = 0.65 * image_reply + 0.25 * text_reply - 0.20 * image_duplicate - 0.10 * text_duplicate
+        score += _dialogue_context_bonus(ocr_text, _ocr_caption(row))
         if row["is_favorite"]:
             score += 0.025
         if row["is_recent"]:
