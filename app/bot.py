@@ -453,7 +453,7 @@ def _reply_send_candidates(results: list, chat_id: int) -> list:
         and (not item.set_short_name or item.set_short_name not in recent_packs)
     ]
     if not fresh:
-        return [next((item for item in results if item.media_id not in cooldown_ids), results[0])]
+        return [item for item in results if item.media_id not in cooldown_ids][:1]
     best = results[0]
     # A clear relevance gap beats a seven-day history veto, but never the
     # short cooldown for the exact same media.
@@ -488,6 +488,11 @@ async def handle_reply_media(message: Message, bot: Bot) -> None:
             return
         from app.sender import DeliveryDiagnostics, send_results
         candidates = _reply_send_candidates(results, message.chat.id)
+        if not candidates:
+            await status.edit_text(
+                "Подходящие ответки уже отправлялись за последние 15 минут. Попробуй позже."
+            )
+            return
         diagnostics = DeliveryDiagnostics()
         sent = await send_results(
             bot, message.chat.id, candidates,

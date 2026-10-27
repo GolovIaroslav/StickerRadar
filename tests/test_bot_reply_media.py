@@ -88,8 +88,10 @@ def test_reply_delivery_failure_message_matches_local_or_remote_reason():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reject_api", [False, True])
-async def test_reply_handler_fake_bot_reports_actual_delivery(monkeypatch, reject_api):
+@pytest.mark.parametrize(("reject_api", "cooldown"), [
+    (False, False), (True, False), (False, True),
+])
+async def test_reply_handler_fake_bot_reports_actual_delivery(monkeypatch, reject_api, cooldown):
     from aiogram.exceptions import TelegramBadRequest
     from aiogram.methods import SendSticker
 
@@ -108,7 +110,10 @@ async def test_reply_handler_fake_bot_reports_actual_delivery(monkeypatch, rejec
     monkeypatch.setattr(bot_module.db, "count_embeddings_for_model", lambda *_: 1)
     monkeypatch.setattr(bot_module.db, "recent_sent_media", lambda *_: {7})
     monkeypatch.setattr(bot_module.db, "recent_sent_packs", lambda *_: {"pack7"})
-    monkeypatch.setattr(bot_module.db, "recent_sent_media_minutes", lambda *_: set())
+    monkeypatch.setattr(
+        bot_module.db, "recent_sent_media_minutes",
+        lambda *_: {7} if cooldown else set(),
+    )
     recorded = []
     monkeypatch.setattr(
         bot_module.db, "record_sent_media", lambda *args: recorded.append(args),
@@ -152,11 +157,16 @@ async def test_reply_handler_fake_bot_reports_actual_delivery(monkeypatch, rejec
 
     client = FakeBot()
     await bot_module.handle_reply_media(FakeMessage(), client)
-    assert client.calls == 1
-    if reject_api:
+    if cooldown:
+        assert client.calls == 0
+        assert not recorded
+        assert "15 минут" in status.last
+    elif reject_api:
+        assert client.calls == 1
         assert not recorded
         assert "Telegram отклонил" in status.last
     else:
+        assert client.calls == 1
         assert recorded == [(77, 7)]
         assert "Готово: 1" in status.last
 
@@ -191,3 +201,21 @@ def test_reply_history_allows_clear_outlier_without_immediate_repeats(
     assert selected
     assert selected[0].media_id == expected
     assert len(selected) <= len(results)
+
+
+
+def test_reply_all_in_short_cooldown_must_not_repeat(monkeypatch):
+    from app import bot
+    from app.search import SearchResult
+
+    def candidate(mid):
+        return SearchResult(
+            mid, str(mid), "sticker", "static", None,
+            f"cached-{mid}", "sticker", "cached",
+            f"pack-{mid}", None, None, False, False, 0.50,
+        )
+
+    monkeypatch.setattr(bot.db, "recent_sent_media", lambda *_: {1, 2})
+    monkeypatch.setattr(bot.db, "recent_sent_packs", lambda *_: {"pack-1", "pack-2"})
+    monkeypatch.setattr(bot.db, "recent_sent_media_minutes", lambda *_: {1, 2})
+    assert bot._reply_send_candidates([candidate(1), candidate(2)], 77) == []
