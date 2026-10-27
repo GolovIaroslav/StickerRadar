@@ -37,9 +37,13 @@ def compare(private: dict, filled: dict) -> dict:
     summary = {"reviewer": filled.get("reviewer"), "total_pairs": len(grades),
                "graded_pairs": sum(x is not None for x in grades.values()),
                "complete_sources": 0, "missing_sources": 0,
+               "compared_sources": 0, "identical_top1": 0,
                "baseline_wins": 0, "shadow_wins": 0, "ties": 0,
                "by_category": {}, "pairs": []}
-    buckets = defaultdict(lambda: {"baseline_wins": 0, "shadow_wins": 0, "ties": 0})
+    buckets = defaultdict(lambda: {
+        "compared_sources": 0, "identical_top1": 0,
+        "baseline_wins": 0, "shadow_wins": 0, "ties": 0,
+    })
     for source_id, items in by_source.items():
         baseline = next((v for v in items.values() if v["pair"]["baseline_rank"] == 1), None)
         shadow = next((v for v in items.values() if v["pair"]["contrastive_rank"] == 1), None)
@@ -50,8 +54,18 @@ def compare(private: dict, filled: dict) -> dict:
             summary["missing_sources"] += 1
             continue
         summary["complete_sources"] += 1
-        winner = ("baseline_wins" if baseline["grade"] > shadow["grade"]
-                  else "shadow_wins" if shadow["grade"] > baseline["grade"] else "ties")
+        if baseline["pair"]["reply_id"] == shadow["pair"]["reply_id"]:
+            # Choosing the same media is not an independent win or a human
+            # preference tie between distinct responses.
+            winner = "identical_top1"
+        else:
+            summary["compared_sources"] += 1
+            buckets[cat]["compared_sources"] += 1
+            winner = (
+                "baseline_wins" if baseline["grade"] > shadow["grade"]
+                else "shadow_wins" if shadow["grade"] > baseline["grade"]
+                else "ties"
+            )
         summary[winner] += 1
         buckets[cat][winner] += 1
         summary["pairs"].append({
