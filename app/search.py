@@ -923,7 +923,7 @@ def search(
         media_kind in (None, "sticker")
         and embedder.model_name == "google/embeddinggemma-2-gguf"
         and dedicated_text_active
-        and len(_ocr_tokens(query)) >= 3
+        and len(_ocr_tokens(query)) >= 2
         and bool(image_best)
         and bool(text_best)
         # The previously strict 0.70 floor discarded a visual top-three match

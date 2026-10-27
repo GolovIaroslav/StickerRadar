@@ -165,3 +165,17 @@ def test_unconvincing_visual_sticker_keeps_better_ocr_semantics(monkeypatch, med
         "tell a bragging guy to get out", top_k=3, media_kind=media_kind,
     )
     assert hits and hits[0].media_id == 2
+
+
+
+@pytest.mark.parametrize("media_kind", [None, "sticker"])
+def test_two_word_visual_query_preserves_clear_image_winner(monkeypatch, media_kind):
+    from app import search
+
+    _setup_multimodal_scores(
+        monkeypatch,
+        image_scores=[0.77, 0.75, 0.73],
+        text_scores=[0.334, 0.499, 0.443],
+    )
+    hits = search.search("bodybuilder meme", top_k=3, media_kind=media_kind)
+    assert hits[0].media_id == 1
