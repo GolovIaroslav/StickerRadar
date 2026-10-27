@@ -262,3 +262,108 @@ def test_one_edit_gate_rejects_two_typos_and_identical_words():
     assert not _ocr_within_one_edit("памагите", "помогите")  # two changes
     assert not _ocr_within_one_edit("привет", "привет")  # not an edit
     assert not _ocr_within_one_edit("привет", "превед")  # multiple changes
+
+
+def test_hybrid_full_search_uses_bounded_one_edit_when_fts_empty(
+    mixed_ocr_index, monkeypatch,
+):
+    import numpy as np
+
+    from app import config, search
+
+    _add_typo_fixture(mixed_ocr_index, 120, "группу")
+    metadata = {
+        r["id"]: r for r in mixed_ocr_index.execute(
+            "SELECT * FROM media_items WHERE is_installed=1 ORDER BY id"
+        )
+    }
+    others = sorted(mid for mid in metadata if mid != 120)
+    ids = others + [120]
+
+    def matrix_scores(scores):
+        return np.array(
+            [[value, np.sqrt(1.0 - value * value)] for value in scores],
+            dtype=np.float32,
+        )
+
+    image_scores = [0.78 - i * 0.015 for i in range(len(others))] + [0.56]
+    text_scores = [0.61 - i * 0.014 for i in range(len(others))] + [0.45]
+    image_cache = search._EmbedCache(
+        count=len(ids), text_count=0, media_ids=ids,
+        vecs=matrix_scores(image_scores),
+        text_media_ids=[], text_vecs=np.empty((0, 0), dtype=np.float32),
+        meta=metadata,
+    )
+    text_cache = search._EmbedCache(
+        count=0, text_count=len(ids), media_ids=[],
+        vecs=np.empty((0, 0), dtype=np.float32),
+        text_media_ids=ids, text_vecs=matrix_scores(text_scores),
+        meta=metadata,
+    )
+
+    class FakeImageEmbedder:
+        model_name = "google/embeddinggemma-2-gguf"
+
+        def embed_text(self, _query):
+            return np.array([1.0, 0.0], dtype=np.float32)
+
+    class FakeTextEmbedder:
+        def model_id(self):
+            return "test-text"
+
+        def embed_text(self, _query, *, is_query):
+            assert is_query
+            return np.array([1.0, 0.0], dtype=np.float32)
+
+    monkeypatch.setattr(config, "TEXT_EMBED_ENABLED", True)
+    monkeypatch.setattr(search, "_get_embedder", FakeImageEmbedder)
+    monkeypatch.setattr(search, "_get_text_embedder", FakeTextEmbedder)
+    monkeypatch.setattr(
+        search, "_load",
+        lambda model: text_cache if model == "test-text" else image_cache,
+    )
+
+    one_edit = search._ocr_one_edit_fts_matches
+    monkeypatch.setattr(search, "_ocr_one_edit_fts_matches", lambda *_: [])
+    before = [r.media_id for r in search.search("грпупу", top_k=20)]
+    monkeypatch.setattr(search, "_ocr_one_edit_fts_matches", one_edit)
+    after = [r.media_id for r in search.search("грпупу", top_k=20)]
+
+    assert before.index(120) >= 10
+    assert after.index(120) < 10
+    assert after.index(120) < before.index(120)
+    assert after[0] != 120  # a typo must not always win top1
+
+
+def test_hybrid_exact_ocr_is_not_overridden_by_one_edit_lane(
+    mixed_ocr_index, monkeypatch,
+):
+    import numpy as np
+
+    from app import config, search
+
+    class Fake:
+        model_name = "google/embeddinggemma-2-gguf"
+
+        def embed_text(self, _query):
+            return np.array([1.0, 0.0], dtype=np.float32)
+
+    meta = {
+        row["id"]: row for row in
+        mixed_ocr_index.execute("SELECT * FROM media_items WHERE is_installed=1")
+    }
+    ids = list(meta)
+    cache = search._EmbedCache(
+        count=len(ids), text_count=0, media_ids=ids,
+        vecs=np.tile([0.9, 0.4358899], (len(ids), 1)).astype(np.float32),
+        text_media_ids=[], text_vecs=np.empty((0, 0), dtype=np.float32),
+        meta=meta,
+    )
+    monkeypatch.setattr(config, "TEXT_EMBED_ENABLED", False)
+    monkeypatch.setattr(search, "_get_embedder", Fake)
+    monkeypatch.setattr(search, "_load", lambda _: cache)
+    def refuse(*_args):
+        raise AssertionError("Do not run typo lane when there is exact OCR FTS")
+    monkeypatch.setattr(search, "_ocr_one_edit_fts_matches", refuse)
+    results = search.search("привет", top_k=20)
+    assert results and results[0].media_id in (101, 102)

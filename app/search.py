@@ -1032,6 +1032,13 @@ def search(
             if alternate >= 0.82 and alternate > ocr_lexical.get(mid, 0.0):
                 ocr_lexical[mid] = alternate
 
+    # An OCR word with one internal typo has no FTS posting. Recover it only
+    # when *all* literal lexical legs missed, without weakening exact-text or
+    # multiword/visual query ranking. The original fuzzy leg remains intact.
+    if not (ocr_ranked or ocr_or_ranked or fts_ranked or fts_or_ranked):
+        for media_id in _ocr_one_edit_fts_matches(query, metadata, candidate_ids):
+            ocr_lexical[media_id] = max(ocr_lexical.get(media_id, 0.0), 0.75)
+
     fts_w = 2.0 if len(query.split()) <= 3 else 1.0
     text_sem_w = (
         2.0 if dedicated_text_active
