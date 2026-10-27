@@ -33,6 +33,7 @@ class DeliveryDiagnostics:
     attempted: int = 0
     skipped_history: int = 0
     skipped_duplicate: int = 0
+    persistence_failures: int = 0
     failures: dict[str, int] = field(default_factory=dict)
 
     def record_failure(self, reason: str) -> None:
@@ -164,21 +165,25 @@ async def _send_upload(
             msg = await _retry_transient_send(
                 lambda: bot.send_sticker(chat_id, FSInputFile(path), reply_markup=markup)
             )
-            file_id = msg.sticker.file_id
-            file_unique_id = msg.sticker.file_unique_id
         else:
             msg = await _retry_transient_send(
                 lambda: bot.send_animation(chat_id, FSInputFile(path), reply_markup=markup)
             )
-            file_id = msg.animation.file_id
-            file_unique_id = msg.animation.file_unique_id
-
-        db.save_bot_file_id(result.media_id, file_id, file_unique_id, send_method)
-        return True
-    except Exception as e:
-        log.error("Upload failed for media_id=%s path=%s: %s", result.media_id, path, e)
-        _note_failure(failure_reasons, _failure_reason(e))
+    except Exception as exc:
+        log.error("Upload failed for media_id=%s path=%s: %s", result.media_id, path, exc)
+        _note_failure(failure_reasons, _failure_reason(exc))
         return False
+
+    # Bot API already confirmed delivery. A broken cache must never turn it
+    # into a reported send failure or cause an automatic duplicate upload.
+    try:
+        payload = msg.sticker if send_method == "sticker" else msg.animation
+        db.save_bot_file_id(
+            result.media_id, payload.file_id, payload.file_unique_id, send_method,
+        )
+    except Exception:
+        log.exception("Delivered media_id=%s, but bot file_id cache update failed", result.media_id)
+    return True
 
 
 def _pick_send_method(result: SearchResult) -> str:
@@ -265,11 +270,20 @@ async def send_results(
             if not ok:
                 diagnostics.record_failure(failures[-1] if failures else "unknown_failure")
         if ok:
-            db.record_sent_media(chat_id, result.media_id)
             seen_ids.add(result.media_id)
             if pack:
                 seen_packs.add(pack)
             sent += 1
+            try:
+                db.record_sent_media(chat_id, result.media_id)
+            except Exception:
+                log.exception(
+                    "Delivered media_id=%s, but send history write failed; stopping batch",
+                    result.media_id,
+                )
+                if diagnostics is not None:
+                    diagnostics.persistence_failures += 1
+                break
         if delay_ms > 0:
             await asyncio.sleep(delay_ms / 1000)
     return sent

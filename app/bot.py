@@ -502,8 +502,13 @@ async def handle_reply_media(message: Message, bot: Bot) -> None:
             await status.edit_text(_reply_delivery_error(diagnostics))
             return
         text_note = f" Текст: <code>{escape(ocr_text[:160])}</code>" if ocr_text else ""
+        history_note = (
+            " История отправки не сохранилась; пакет остановлен во избежание повторов."
+            if diagnostics.persistence_failures else ""
+        )
         await status.edit_text(
-            f"Готово: {sent} разных ответочек. Я искал реакцию, а не дубликаты сюжета.{text_note}",
+            f"Готово: {sent} разных ответочек. Я искал реакцию, а не дубликаты сюжета."
+            f"{history_note}{text_note}",
             parse_mode="HTML",
         )
     except Exception as exc:

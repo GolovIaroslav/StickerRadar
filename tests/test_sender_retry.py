@@ -231,3 +231,80 @@ async def test_delivery_diagnostics_classify_api_vs_network(monkeypatch, tmp_pat
     assert report.attempted == 1
     assert report.failures == {("network_error" if network else "telegram_rejection"): 1}
     assert calls == ["old-id"] * (2 if network else 1)
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["sticker", "gif"])
+async def test_successful_api_upload_remains_successful_if_file_id_cache_fails(
+    monkeypatch, tmp_path, kind,
+):
+    import sqlite3
+
+    from app import sender
+
+    source = tmp_path / ("source.webp" if kind == "sticker" else "source.mp4")
+    source.write_bytes(b"synthetic")
+    calls = []
+
+    class FakeBot:
+        async def send_sticker(self, chat_id, sticker, **kwargs):
+            calls.append("sticker")
+            return SimpleNamespace(
+                sticker=SimpleNamespace(file_id="ok", file_unique_id="unique"),
+            )
+
+        async def send_animation(self, chat_id, animation, **kwargs):
+            calls.append("animation")
+            return SimpleNamespace(
+                animation=SimpleNamespace(file_id="ok", file_unique_id="unique"),
+            )
+
+    def fail_cache(*_args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(sender.db, "save_bot_file_id", fail_cache)
+    failure_reasons = []
+    ok = await sender.send_result(
+        FakeBot(), 77, _media(source, kind=kind, cached=False),
+        failure_reasons=failure_reasons,
+    )
+    assert ok is True
+    assert failure_reasons == []
+    assert calls == ["sticker" if kind == "sticker" else "animation"]
+
+
+@pytest.mark.asyncio
+async def test_successful_delivery_counts_once_if_history_write_fails(
+    monkeypatch, tmp_path,
+):
+    import sqlite3
+
+    from app import sender
+
+    first = _media(tmp_path / "not-needed-1.webp")
+    second = _media(tmp_path / "not-needed-2.webp")
+    second.media_id = 43
+    first.set_short_name = "one-pack"
+    second.set_short_name = "two-pack"
+    seen = []
+
+    class FakeBot:
+        async def send_sticker(self, chat_id, sticker, **kwargs):
+            seen.append(sticker)
+            return SimpleNamespace()
+
+    def fail_history(*_args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(sender.db, "record_sent_media", fail_history)
+    diagnostics = sender.DeliveryDiagnostics()
+    count = await sender.send_results(
+        FakeBot(), 77, [first, second], delay_ms=0,
+        exclude_recent=False, diagnostics=diagnostics,
+    )
+    assert count == 1
+    assert seen == ["old-id"]
+    assert diagnostics.attempted == 1
+    assert diagnostics.persistence_failures == 1
+    assert diagnostics.failures == {}

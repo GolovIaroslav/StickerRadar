@@ -88,10 +88,13 @@ def test_reply_delivery_failure_message_matches_local_or_remote_reason():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("reject_api", "cooldown"), [
-    (False, False), (True, False), (False, True),
+@pytest.mark.parametrize(("reject_api", "cooldown", "history_failure"), [
+    (False, False, False), (True, False, False), (False, True, False),
+    (False, False, True),
 ])
-async def test_reply_handler_fake_bot_reports_actual_delivery(monkeypatch, reject_api, cooldown):
+async def test_reply_handler_fake_bot_reports_actual_delivery(
+    monkeypatch, reject_api, cooldown, history_failure,
+):
     from aiogram.exceptions import TelegramBadRequest
     from aiogram.methods import SendSticker
 
@@ -115,9 +118,14 @@ async def test_reply_handler_fake_bot_reports_actual_delivery(monkeypatch, rejec
         lambda *_: {7} if cooldown else set(),
     )
     recorded = []
-    monkeypatch.setattr(
-        bot_module.db, "record_sent_media", lambda *args: recorded.append(args),
-    )
+
+    def record_sent(*args):
+        if history_failure:
+            import sqlite3
+            raise sqlite3.OperationalError("database is locked")
+        recorded.append(args)
+
+    monkeypatch.setattr(bot_module.db, "record_sent_media", record_sent)
     monkeypatch.setattr(
         inbound_media, "analyze_incoming_media", lambda *_args: ([item], "мне плохо"),
     )
@@ -165,6 +173,11 @@ async def test_reply_handler_fake_bot_reports_actual_delivery(monkeypatch, rejec
         assert client.calls == 1
         assert not recorded
         assert "Telegram отклонил" in status.last
+    elif history_failure:
+        assert client.calls == 1
+        assert not recorded
+        assert "Готово: 1" in status.last
+        assert "истори" in status.last.lower()
     else:
         assert client.calls == 1
         assert recorded == [(77, 7)]
