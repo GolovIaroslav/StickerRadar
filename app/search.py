@@ -228,11 +228,13 @@ def _ocr_phrase_bonus(query: str, caption: str) -> float:
     if not caption:
         return 0.0
     phrase = _ocr_normalized_line(query)
-    if len(phrase) < 12 or len(phrase.split()) < 2:
+    if len(phrase.split()) < 2:
         return 0.0
     text = _ocr_normalized_line(caption)
-    if phrase == text:
+    if phrase == text and len(phrase) >= 8:
         return 1.0
+    if len(phrase) < 12:
+        return 0.0
     if f" {phrase} " in f" {text} ":
         return 0.4
     return 0.0

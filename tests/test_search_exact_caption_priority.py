@@ -128,3 +128,12 @@ def test_qwen_only_fallback_keeps_full_ocr_caption_above_semantic_noise(
         "stjckers stjckers stjckers stjckers", top_k=9
     )
     assert hits and hits[0].media_id == 9
+
+
+
+def test_meaningful_short_complete_ocr_phrase_has_priority():
+    from app import search
+
+    assert search._ocr_phrase_bonus("мне плохо", "мне плохо") == 1.0
+    assert search._ocr_phrase_bonus("я не", "я не") == 0.0
+    assert search._ocr_phrase_bonus("мне плохо", "мне плохо сегодня") == 0.0
