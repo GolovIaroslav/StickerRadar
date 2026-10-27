@@ -89,7 +89,14 @@ def test_real_public_reserved_vp9_repair_without_touching_source(tmp_path, monke
     monkeypatch.setattr(config, "FRAME_COUNT", 3)
     original = hashlib.sha256(sample.read_bytes()).hexdigest()
     frame_dir = tmp_path / "frames"
-    paths, repaired = public_webm_frames(sample, frame_dir, extract_inbound_frames)
+    # Exercise the experiment-only fallback even though inbound_media now
+    # handles this file itself; a legacy extractor would still fail.
+    def legacy_extract(path, destination):
+        if path == sample:
+            raise RuntimeError("legacy decoder cannot read reserved VP9 colorspace")
+        return extract_inbound_frames(path, destination)
+
+    paths, repaired = public_webm_frames(sample, frame_dir, legacy_extract)
     assert repaired == "vp9_color_metadata" and 1 <= len(paths) <= 3
     assert all(f.is_file() and f.stat().st_size > 0 for f in paths)
     assert hashlib.sha256(sample.read_bytes()).hexdigest() == original
@@ -102,7 +109,6 @@ def test_short_one_frame_public_webm_uses_first_frame(tmp_path, monkeypatch):
     from pathlib import Path
 
     from app import config
-    from app.inbound_media import extract_inbound_frames
     from scripts.prepare_public_stickerqueries_frames import public_webm_frames
 
     source = (Path("/home/jar/Documents/projects/StickerRadar") /
@@ -112,8 +118,13 @@ def test_short_one_frame_public_webm_uses_first_frame(tmp_path, monkeypatch):
         pytest.skip("Pinned public WebM not available")
     monkeypatch.setattr(config, "FRAME_COUNT", 3)
     before = hashlib.sha256(source.read_bytes()).hexdigest()
-    paths, fallback = public_webm_frames(source, tmp_path / "frames",
-                                          extract_inbound_frames)
+    # Simulate the historical seek-only decoder to exercise the study's
+    # independent first-frame retry, regardless of current inbound fixes.
+    def legacy_extract(_path, destination):
+        destination.mkdir(parents=True, exist_ok=True)
+        raise RuntimeError("legacy decoder missed the only frame")
+
+    paths, fallback = public_webm_frames(source, tmp_path / "frames", legacy_extract)
     assert fallback == "first_frame"
     assert len(paths) == 1 and paths[0].stat().st_size > 0
     assert hashlib.sha256(source.read_bytes()).hexdigest() == before

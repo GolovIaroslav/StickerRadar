@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from PIL import Image
@@ -42,7 +43,7 @@ def _pillow_frames(source: Path, destination: Path) -> list[Path]:
         return paths
 
 
-def _video_frames(source: Path, destination: Path) -> list[Path]:
+def _video_frames(source: Path, destination: Path, *, allow_vp9_repair: bool = True) -> list[Path]:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg is required to read an incoming video sticker or GIF")
@@ -58,6 +59,7 @@ def _video_frames(source: Path, destination: Path) -> list[Path]:
         except ValueError:
             pass
     paths: list[Path] = []
+    invalid_color_space = False
     for index, position in enumerate(_positions(config.FRAME_COUNT)):
         out = destination / f"frame_{index:03d}.png"
         command = [ffmpeg, "-y"]
@@ -67,9 +69,39 @@ def _video_frames(source: Path, destination: Path) -> list[Path]:
         completed = subprocess.run(command, capture_output=True, timeout=30)
         if completed.returncode == 0 and out.exists() and out.stat().st_size:
             paths.append(out)
-    if not paths:
-        raise RuntimeError(f"could not extract frames from {source.name}")
-    return paths
+        elif b"invalid color space" in completed.stderr.lower():
+            invalid_color_space = True
+    if paths:
+        return paths
+    # Very short WebMs can have no frame at any nonzero sampled timestamp.
+    first = destination / "frame_000.png"
+    fallback = subprocess.run(
+        [ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(source),
+         "-frames:v", "1", "-vf",
+         "scale=512:512:force_original_aspect_ratio=decrease", str(first)],
+        capture_output=True, timeout=30,
+    )
+    if fallback.returncode == 0 and first.is_file() and first.stat().st_size:
+        return [first]
+    first.unlink(missing_ok=True)
+    invalid_color_space |= b"invalid color space" in fallback.stderr.lower()
+    if invalid_color_space and allow_vp9_repair and source.suffix.lower() == ".webm":
+        # VP9 reserved-color-space metadata can block PNG conversion.
+        # Never rewrite the incoming file; retry once on a temporary bitstream copy.
+        with tempfile.TemporaryDirectory(prefix="stickerradar-inbound-vp9-") as tmp:
+            corrected = Path(tmp) / "repaired.webm"
+            repair = subprocess.run(
+                [ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(source),
+                 "-map", "0:v:0", "-c:v", "copy", "-bsf:v",
+                 "vp9_metadata=color_space=bt709", str(corrected)],
+                capture_output=True, timeout=30,
+            )
+            if repair.returncode == 0 and corrected.is_file():
+                try:
+                    return _video_frames(corrected, destination, allow_vp9_repair=False)
+                except RuntimeError:
+                    pass
+    raise RuntimeError(f"could not extract frames from {source.name}")
 
 
 def _tgs_frames(source: Path, destination: Path) -> list[Path]:
