@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import signal
+import sqlite3
 import tempfile
 from functools import partial
 from html import escape
@@ -487,7 +488,15 @@ async def handle_reply_media(message: Message, bot: Bot) -> None:
             await status.edit_text("Не нашёл достаточно сильных ответочек в индексированной коллекции.")
             return
         from app.sender import DeliveryDiagnostics, send_results
-        candidates = _reply_send_candidates(results, message.chat.id)
+        try:
+            candidates = _reply_send_candidates(results, message.chat.id)
+        except sqlite3.Error:
+            log.exception("Reply history lookup failed")
+            await status.edit_text(
+                "Не удалось прочитать историю отправок из SQLite. "
+                "Ответки не отправлены, чтобы избежать повторов."
+            )
+            return
         if not candidates:
             await status.edit_text(
                 "Подходящие ответки уже отправлялись за последние 15 минут. Попробуй позже."

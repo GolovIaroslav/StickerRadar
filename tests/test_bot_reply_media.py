@@ -232,3 +232,60 @@ def test_reply_all_in_short_cooldown_must_not_repeat(monkeypatch):
     monkeypatch.setattr(bot.db, "recent_sent_packs", lambda *_: {"pack-1", "pack-2"})
     monkeypatch.setattr(bot.db, "recent_sent_media_minutes", lambda *_: {1, 2})
     assert bot._reply_send_candidates([candidate(1), candidate(2)], 77) == []
+
+
+
+@pytest.mark.asyncio
+async def test_reply_history_read_failure_reports_sqlite_not_media_decode(
+    monkeypatch,
+):
+    import sqlite3
+
+    from app import bot as module
+    from app import inbound_media
+
+    monkeypatch.setattr(module.config, "OWNER_USER_ID", 77)
+    monkeypatch.setattr(module.db, "count_embeddings_for_model", lambda *_: 1)
+    monkeypatch.setattr(
+        inbound_media,
+        "analyze_incoming_media",
+        lambda *_: ([SimpleNamespace(media_id=2, set_short_name="pack", score=1.0)], "text"),
+    )
+
+    def broken_history(*_args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(module.db, "recent_sent_media", broken_history)
+
+    class Status:
+        text = ""
+
+        async def edit_text(self, text, **_kwargs):
+            self.text = text
+
+    status = Status()
+
+    class Message:
+        from_user = SimpleNamespace(id=77)
+        chat = SimpleNamespace(id=77)
+        sticker = SimpleNamespace(is_animated=False, is_video=False)
+        animation = document = reply_to_message = None
+
+        async def answer(self, *_args, **_kwargs):
+            return status
+
+    class FakeBot:
+        calls = 0
+
+        async def download(self, _media, destination):
+            Path(destination).write_bytes(b"test")
+
+        async def send_sticker(self, *_args, **_kwargs):
+            self.calls += 1
+            raise AssertionError("History is unavailable: sending would bypass cooldown")
+
+    client = FakeBot()
+    await module.handle_reply_media(Message(), client)
+    assert client.calls == 0
+    assert "истори" in status.text.lower()
+    assert "медиа" not in status.text.lower()
