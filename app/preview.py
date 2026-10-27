@@ -125,10 +125,65 @@ def _extract_webp(row: sqlite3.Row) -> list[tuple[float, Path]]:
     return [(0.0, out)]
 
 
+def _probe_frame_count(src: Path) -> int | None:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        result = subprocess.run(
+            [ffprobe, "-v", "error", "-count_frames", "-select_streams",
+             "v:0", "-show_entries", "stream=nb_read_frames",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(src)],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+        count = int(result.stdout.strip())
+        return count if result.returncode == 0 and count > 0 else None
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _decode_video_by_frame_number(
+    src: Path, out_dir: Path, ffmpeg: str, total: int,
+) -> tuple[list[tuple[float, Path]], bool]:
+    count = min(max(1, config.FRAME_COUNT), total)
+    indices = (
+        [round(i * (total - 1) / (count - 1)) for i in range(count)]
+        if count > 1 else [0]
+    )
+    positions = [index / max(1, total - 1) for index in indices]
+    selection = "+".join(f"eq(n,{i})" for i in indices)
+    command = [
+        ffmpeg, "-nostdin", "-y", "-v", "error", "-threads", "2",
+        "-i", str(src), "-vf",
+        f"select='{selection}',scale=512:512:force_original_aspect_ratio=decrease",
+        "-fps_mode", "passthrough", "-frames:v", str(len(indices)),
+        "-start_number", "0", str(out_dir / "frame_%03d.png"),
+    ]
+    try:
+        proc = subprocess.run(command, capture_output=True, timeout=35, check=False)
+    except (subprocess.TimeoutExpired, OSError):
+        return [], False
+    if proc.returncode:
+        error = proc.stderr.decode(errors="replace").lower()
+        return [], "invalid color space" in error
+    frames = []
+    for pos, idx in zip(positions, range(len(indices)), strict=True):
+        path = out_dir / f"frame_{idx:03d}.png"
+        if path.is_file() and path.stat().st_size and _valid_image(path):
+            frames.append((pos, path))
+    return frames, False
+
+
 def _decode_video_frames(
     src: Path, out_dir: Path, ffmpeg: str,
 ) -> tuple[list[tuple[float, Path]], bool]:
     duration = _probe_duration(src)
+    if duration is None or duration < 0.1:
+        count = _probe_frame_count(src)
+        if count:
+            frames, invalid = _decode_video_by_frame_number(src, out_dir, ffmpeg, count)
+            if frames or invalid:
+                return frames, invalid
     positions = _frame_positions(config.FRAME_COUNT)
     results: list[tuple[float, Path]] = []
     invalid_color_space = False
