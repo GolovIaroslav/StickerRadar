@@ -41,15 +41,23 @@ def test_reply_packet_contains_source_reply_images_and_no_invented_grades(tmp_pa
     baseline, contrastive = example_data()
     database = tmp_path / "synthetic.sqlite"
     with sqlite3.connect(database) as conn:
-        conn.execute("CREATE TABLE media_items(id INTEGER PRIMARY KEY, local_path TEXT)")
+        conn.execute(
+            "CREATE TABLE media_items("
+            "id INTEGER PRIMARY KEY, local_path TEXT, media_kind TEXT DEFAULT 'sticker',"
+            "is_installed INTEGER DEFAULT 1, is_favorite INTEGER DEFAULT 0,"
+            "is_recent INTEGER DEFAULT 0, is_saved_gif INTEGER DEFAULT 0)"
+        )
         for media_id in range(101, 104):
             p = tmp_path / f"source-{media_id}.png"
             Image.new("RGB", (15, 15), (media_id, 10, 30)).save(p)
-            conn.execute("INSERT INTO media_items VALUES (?,?)", (media_id, str(p)))
+            conn.execute("INSERT INTO media_items(id,local_path) VALUES (?,?)", (media_id, str(p)))
         for media_id in range(201, 207):
             p = tmp_path / f"reply-{media_id}.png"
             Image.new("RGB", (15, 15), (10, media_id, 50)).save(p)
-            conn.execute("INSERT INTO media_items VALUES (?,?)", (media_id, str(p)))
+            conn.execute("INSERT INTO media_items(id,local_path) VALUES (?,?)", (media_id, str(p)))
+        conn.execute(
+            "UPDATE media_items SET media_kind='gif', is_saved_gif=0 WHERE id=205",
+        )
     checksum = hashlib.sha256(database.read_bytes()).hexdigest()
     destination = tmp_path / "new-packet"
     result = prepare_packet(
@@ -74,6 +82,7 @@ def test_reply_packet_contains_source_reply_images_and_no_invented_grades(tmp_pa
         assert img.size == (940, 470)
     private = json.loads((destination / "private-selection-key.json").read_text())
     assert len(private["pairs"]) == 12
+    assert all(pair["reply_id"] != 205 for pair in private["pairs"])
     assert "source_id" not in json.dumps(a)
     assert "reply_id" not in json.dumps(a)
     assert "Оценка пары" in (destination / "review.html").read_text()
@@ -91,3 +100,16 @@ def test_reviewer_folder_must_be_new(tmp_path):
         pass
     else:
         raise AssertionError("Overwriting an existing review would destroy unexported grades")
+
+
+
+def test_pair_selection_filters_inactive_media_before_review():
+    baseline, contrastive = example_data()
+    active = {101, 102, 103, 201, 202, 203, 204, 206}
+    groups = select_pairs(baseline, contrastive, heldout=1, active_ids=active)
+    assert all(x["source_id"] in active for x in groups)
+    assert all(set(x["candidate_ids"]) <= active for x in groups)
+    assert all(205 not in x["candidate_ids"] for x in groups)
+    for group in groups:
+        assert group["baseline_ids"][0] in active
+        assert group["shadow_ids"][0] in active

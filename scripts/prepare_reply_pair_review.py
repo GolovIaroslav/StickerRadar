@@ -11,6 +11,7 @@ import json
 import random
 import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -23,7 +24,8 @@ REVIEW_PROMPT = "Насколько ПРАВЫЙ стикер подходит �
 
 
 def select_pairs(baseline: dict, contrastive: dict, *,
-                 seed: int = 20261027, heldout: int = 4) -> list[dict]:
+                 seed: int = 20261027, heldout: int = 4,
+                 active_ids: set[int] | None = None) -> list[dict]:
     """Freeze candidate selection before humans see any rankings or labels."""
     rng = random.Random(seed)
     sources = baseline["sources"]
@@ -39,8 +41,12 @@ def select_pairs(baseline: dict, contrastive: dict, *,
         source = int(item["id"])
         if source not in by_id:
             raise ValueError(f"No contrastive output for {source}")
-        original = list(dict.fromkeys(int(mid) for mid in item["baseline_ids"] if mid != source))
-        shadow = list(dict.fromkeys(int(mid) for mid in by_id[source]["contrastive_top10"] if mid != source))
+        if active_ids is not None and source not in active_ids:
+            raise ValueError(f"Source is not active: {source}")
+        def eligible(mid: int) -> bool:
+            return mid != source and (active_ids is None or mid in active_ids)
+        original = list(dict.fromkeys(int(mid) for mid in item["baseline_ids"] if eligible(mid)))
+        shadow = list(dict.fromkeys(int(mid) for mid in by_id[source]["contrastive_top10"] if eligible(mid)))
         picked = list(dict.fromkeys([*original[:2], *shadow[:1]]))
         tail = [mid for mid in original[2:10] if mid not in picked]
         if tail:
@@ -89,7 +95,23 @@ def _pair_png(left: Image.Image, right: Image.Image, target: Path) -> None:
 def prepare_packet(db_path: Path, baseline: dict, contrastive: dict,
                    template: Path, output_dir: Path, *,
                    seed: int = 20261027, heldout: int = 4) -> dict:
-    selected = select_pairs(baseline, contrastive, seed=seed, heldout=heldout)
+    if output_dir.exists():
+        raise FileExistsError(output_dir)
+    # A saved embedding does not imply that a sticker/GIF remains in the
+    # collection. Exclude former pack contents and unsaved GIFs before grading.
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as read_db:
+        read_db.execute("PRAGMA query_only=ON")
+        active_ids = {
+            int(row[0]) for row in read_db.execute(
+                """SELECT id FROM media_items
+                   WHERE (media_kind='gif' AND is_saved_gif=1)
+                      OR (media_kind!='gif' AND
+                          (is_installed=1 OR is_favorite=1 OR is_recent=1))"""
+            )
+        }
+    selected = select_pairs(
+        baseline, contrastive, seed=seed, heldout=heldout, active_ids=active_ids,
+    )
     output_dir.mkdir(parents=True, exist_ok=False)
     images = output_dir / "images"
     images.mkdir()
