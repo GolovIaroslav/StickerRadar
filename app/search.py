@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -216,14 +217,20 @@ _OCR_STATE_SYNONYMS = {
 }
 
 
+@lru_cache(maxsize=8192)
+def _ocr_normalized_line(text: str) -> str:
+    """Bounded cache keyed by actual OCR text, safe when an OCR value changes."""
+    return " ".join(_ocr_normalize(text).split())
+
+
 def _ocr_phrase_bonus(query: str, caption: str) -> float:
     """Prioritize a literal OCR phrase before broader fuzzy/semantic matches."""
     if not caption:
         return 0.0
-    phrase = " ".join(_ocr_normalize(query).split())
+    phrase = _ocr_normalized_line(query)
     if len(phrase) < 12 or len(phrase.split()) < 2:
         return 0.0
-    text = " ".join(_ocr_normalize(caption).split())
+    text = _ocr_normalized_line(caption)
     if phrase == text:
         return 1.0
     if f" {phrase} " in f" {text} ":
@@ -247,6 +254,7 @@ def _is_current_media(row: Any) -> bool:
     return bool(row["is_installed"] or row["is_favorite"] or row["is_recent"])
 
 
+@lru_cache(maxsize=16384)
 def _ocr_token_key(token: str) -> str:
     original = token.lower()
     key = original.translate(_OCR_LOOKALIKE)
@@ -287,20 +295,27 @@ _ENGLISH_FUNCTION_WORDS = (
 _OCR_STOPWORDS.update(_ocr_token_key(word) for word in _ENGLISH_FUNCTION_WORDS)
 
 
-def _ocr_tokens(text: str) -> list[str]:
+@lru_cache(maxsize=8192)
+def _ocr_tokens(text: str) -> tuple[str, ...]:
     normalized = _ocr_normalize(text)
-    return [
+    return tuple(
         _ocr_token_key(token)
         for token in normalized.split()
         if token and _ocr_token_key(token) not in _OCR_STOPWORDS
-    ]
+    )
 
 
+@lru_cache(maxsize=16384)
 def _ocr_stem(token: str) -> str:
     for suffix in _OCR_SUFFIXES:
         if len(token) - len(suffix) >= 4 and token.endswith(suffix):
             return token[:-len(suffix)]
     return token
+
+
+@lru_cache(maxsize=8192)
+def _ocr_state_line(text: str) -> str:
+    return " ".join(_ocr_token_key(t) for t in _ocr_normalize(text).split())
 
 
 def ocr_text_match_score(query: str, ocr_text: str) -> float:
@@ -337,8 +352,8 @@ def ocr_text_match_score(query: str, ocr_text: str) -> float:
     # Keep function words for this very specific adjacent-token recovery: OCR
     # frequently turns the initial ``м`` in ``мне плохо`` into ``те плохо``.
     # They are intentionally excluded from generic fuzzy scoring above.
-    state_query = " ".join(_ocr_token_key(t) for t in _ocr_normalize(query).split())
-    state_text = " ".join(_ocr_token_key(t) for t in _ocr_normalize(ocr_text).split())
+    state_query = _ocr_state_line(query)
+    state_text = _ocr_state_line(ocr_text)
     state_bonus = 0.55 if "плох" in state_query and re.search(r"(?:мне|те)\s+плох", state_text) else 0.0
     return min(1.0, 0.65 * coverage + 0.25 * quality + phrase_bonus + state_bonus)
 
