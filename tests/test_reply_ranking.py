@@ -18,6 +18,8 @@ def _meta(mid: int, pack: str) -> dict[str, object]:
         "emoji": None,
         "is_favorite": 0,
         "is_recent": 0,
+        "is_installed": 1,
+        "is_saved_gif": 0,
     }
 
 
@@ -153,3 +155,44 @@ def test_reply_context_reorders_direct_answer_ahead_of_generic_reaction(monkeypa
         ocr_text=incoming, top_k=3,
     )
     assert [h.media_id for h in hits][:2] == [2, 1]
+
+
+
+def test_reply_ranking_excludes_removed_media_but_keeps_favorites_and_saved_gifs(
+    monkeypatch,
+):
+    from app import replies, search
+
+    meta = {
+        1: {**_meta(1, "removed"), "is_installed": 0},
+        2: {**_meta(2, "favorite"), "is_installed": 0, "is_favorite": 1},
+        3: {**_meta(3, "unsaved-gif"), "media_kind": "gif",
+            "is_installed": 0, "is_saved_gif": 0},
+        4: {**_meta(4, "saved-gif"), "media_kind": "gif", "is_saved_gif": 1},
+        5: _meta(5, "installed"),
+    }
+    cache = search._EmbedCache(
+        count=5, text_count=0,
+        media_ids=list(meta),
+        vecs=np.array([
+            [0.1, 0.99], [0.1, 0.98], [0.1, 0.97],
+            [0.1, 0.96], [0.1, 0.95],
+        ], dtype=np.float32),
+        text_media_ids=[], text_vecs=np.empty((0, 0), dtype=np.float32),
+        meta=meta,
+    )
+
+    class FakeEmbedder:
+        model_name = "test"
+
+        def embed_texts(self, prompts):
+            return np.array([[0.0, 1.0] for _ in prompts], dtype=np.float32)
+
+    monkeypatch.setattr(replies, "_get_embedder", FakeEmbedder)
+    monkeypatch.setattr(replies, "_load", lambda _: cache)
+    candidates = replies.rank_reply_candidates(
+        image_vectors=[np.array([1.0, 0.0], dtype=np.float32)],
+        ocr_text="", top_k=10,
+    )
+    assert {item.media_id for item in candidates} == {2, 4, 5}
+    assert all(item.media_id not in (1, 3) for item in candidates)

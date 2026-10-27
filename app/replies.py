@@ -15,6 +15,7 @@ from app.search import (
     SearchResult,
     _EmbedCache,
     _get_embedder,
+    _is_current_media,
     _load,
     _ocr_caption,
     _ocr_normalized_line,
@@ -163,7 +164,7 @@ def rank_reply_candidates(
     ranked: list[SearchResult] = []
     for media_id in candidate_ids:
         row = cache.meta.get(media_id)
-        if row is None:
+        if row is None or not _is_current_media(row):
             continue
         # The source only chooses a response profile. Rewarding source overlap
         # turns the feature back into ordinary nearest-neighbour search, so it
