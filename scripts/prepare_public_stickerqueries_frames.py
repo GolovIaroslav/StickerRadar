@@ -20,10 +20,21 @@ from scripts.download_public_stickerqueries_subset import verify_sample
 def public_webm_frames(source: Path, destination: Path, extract_fn):
     """Retry invalid VP9 reserved color metadata only on a private study copy."""
     try:
-        return extract_fn(source, destination), False
+        return extract_fn(source, destination), None
     except RuntimeError:
         if source.suffix.lower() != ".webm":
             raise
+        # Short, one-frame WebMs can miss all duration-based seek positions.
+        first = destination / "frame_000.png"
+        result = subprocess.run(
+            ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(source),
+             "-frames:v", "1", "-vf",
+             "scale=512:512:force_original_aspect_ratio=decrease", str(first)],
+            capture_output=True, timeout=30, check=False,
+        )
+        if result.returncode == 0 and first.is_file() and first.stat().st_size:
+            return [first], "first_frame"
+        first.unlink(missing_ok=True)
         probe = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries",
              "stream=codec_name,color_space", "-of", "json", str(source)],
@@ -46,7 +57,7 @@ def public_webm_frames(source: Path, destination: Path, extract_fn):
             paths = extract_fn(fixed, destination)
             if not paths:
                 raise RuntimeError("Repaired VP9 has no decodable frames")
-            return paths, True
+            return paths, "vp9_color_metadata"
         finally:
             fixed.unlink(missing_ok=True)
 
@@ -78,9 +89,9 @@ def prepare(sample_path: Path, assets: Path, output: Path, extract_fn) -> dict:
                 raise ValueError(f"Public binary changed: {name}")
             frame_dir = stage / src.stem
             if sample["study"] == "public-stickerqueries-unseen-gallery-growth-v1":
-                paths, repaired = public_webm_frames(src, frame_dir, extract_fn)
+                paths, fallback = public_webm_frames(src, frame_dir, extract_fn)
             else:
-                paths, repaired = extract_fn(src, frame_dir), False
+                paths, fallback = extract_fn(src, frame_dir), None
             if not 1 <= len(paths) <= 3:
                 raise ValueError(f"Expected at most three sampled frames: {name}")
             for path in paths:
@@ -88,7 +99,7 @@ def prepare(sample_path: Path, assets: Path, output: Path, extract_fn) -> dict:
                     raise ValueError("Frame extractor returned a file outside study")
             rows.append({
                 "sticker_id": name,
-                "vp9_reserved_color_repaired": repaired,
+                "video_fallback": fallback,
                 "frames": [{
                     "path": f"{src.stem}/{path.name}",
                     "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),

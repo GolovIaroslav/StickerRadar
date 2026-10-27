@@ -90,7 +90,30 @@ def test_real_public_reserved_vp9_repair_without_touching_source(tmp_path, monke
     original = hashlib.sha256(sample.read_bytes()).hexdigest()
     frame_dir = tmp_path / "frames"
     paths, repaired = public_webm_frames(sample, frame_dir, extract_inbound_frames)
-    assert repaired and 1 <= len(paths) <= 3
+    assert repaired == "vp9_color_metadata" and 1 <= len(paths) <= 3
     assert all(f.is_file() and f.stat().st_size > 0 for f in paths)
     assert hashlib.sha256(sample.read_bytes()).hexdigest() == original
     assert not list(tmp_path.glob("*.fixed.webm"))
+
+
+
+def test_short_one_frame_public_webm_uses_first_frame(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    from app import config
+    from app.inbound_media import extract_inbound_frames
+    from scripts.prepare_public_stickerqueries_frames import public_webm_frames
+
+    source = (Path("/home/jar/Documents/projects/StickerRadar") /
+              "data/diagnostics/20261027-public-gallery-stress-v1/assets/"
+              "5334698266120436813.webm")
+    if not source.is_file():
+        pytest.skip("Pinned public WebM not available")
+    monkeypatch.setattr(config, "FRAME_COUNT", 3)
+    before = hashlib.sha256(source.read_bytes()).hexdigest()
+    paths, fallback = public_webm_frames(source, tmp_path / "frames",
+                                          extract_inbound_frames)
+    assert fallback == "first_frame"
+    assert len(paths) == 1 and paths[0].stat().st_size > 0
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == before
