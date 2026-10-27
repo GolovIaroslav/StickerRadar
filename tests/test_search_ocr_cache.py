@@ -43,3 +43,28 @@ def test_cached_text_helpers_preserve_special_characters_and_short_caption_cases
         second = search.ocr_text_match_score(query, caption)
         assert first == second
         assert search._ocr_phrase_bonus(query, caption) == search._ocr_phrase_bonus(query, caption)
+
+
+
+def test_word_similarity_cache_matches_difflib_exactly():
+    from difflib import SequenceMatcher
+
+    search._ocr_approx_ratio.cache_clear()
+    for left, right in (
+        ("злость", "злост"), ("bad", "sad"), ("hello", "hello"),
+        ("mother", "father"), ("пятница", "пянтица"),
+    ):
+        expected = SequenceMatcher(None, left, right).ratio()
+        assert search._ocr_approx_ratio(left, right) == expected
+        assert search._ocr_approx_ratio(left, right) == expected
+    details = search._ocr_approx_ratio.cache_info()
+    assert details.hits >= 5
+    assert details.maxsize == 65536
+
+
+def test_changed_ocr_tokens_cannot_inherit_old_pair_scores():
+    search._ocr_approx_ratio.cache_clear()
+    first = search.ocr_text_match_score("пятница", "пятница")
+    second = search.ocr_text_match_score("пятница", "пятницаа")
+    assert first >= second
+    assert search._ocr_approx_ratio.cache_info().currsize <= 65536

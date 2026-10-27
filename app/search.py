@@ -318,9 +318,16 @@ def _ocr_state_line(text: str) -> str:
     return " ".join(_ocr_token_key(t) for t in _ocr_normalize(text).split())
 
 
+@lru_cache(maxsize=65536)
+def _ocr_approx_ratio(left: str, right: str) -> float:
+    """Memoize identical difflib word comparisons without changing their score."""
+    from difflib import SequenceMatcher
+
+    return SequenceMatcher(None, left, right).ratio()
+
+
 def ocr_text_match_score(query: str, ocr_text: str) -> float:
     """Score useful OCR overlap, tolerant of inflection and common OCR lookalikes."""
-    from difflib import SequenceMatcher
 
     query_tokens = [_ocr_stem(t) for t in _ocr_tokens(query)]
     text_tokens = [_ocr_stem(t) for t in _ocr_tokens(ocr_text)]
@@ -339,7 +346,7 @@ def ocr_text_match_score(query: str, ocr_text: str) -> float:
             ):
                 best = max(best, 0.82)
             elif min(len(query_token), len(text_token)) >= 4:
-                ratio = SequenceMatcher(None, query_token, text_token).ratio()
+                ratio = _ocr_approx_ratio(query_token, text_token)
                 if ratio >= 0.82:
                     best = max(best, 0.55)
         matched.append(best)
