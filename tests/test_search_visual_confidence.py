@@ -179,3 +179,42 @@ def test_two_word_visual_query_preserves_clear_image_winner(monkeypatch, media_k
     )
     hits = search.search("bodybuilder meme", top_k=3, media_kind=media_kind)
     assert hits[0].media_id == 1
+
+
+
+def test_bounded_shadow_ocr_recovers_visually_strong_misread_caption(monkeypatch):
+    from app import search
+
+    _setup_multimodal_scores(
+        monkeypatch,
+        image_scores=[0.783, 0.777, 0.66],
+        text_scores=[0.765, 0.435, 0.60],
+        captions={1: "мне плохо", 2: "мh шлохо", 3: "другая картинка"},
+    )
+    called = []
+
+    def shadow(ids):
+        called.append(ids)
+        return {2: "MHe ПЛОХО 2"}
+
+    monkeypatch.setattr(search, "_shadow_ocr_for_visual_candidates", shadow, raising=False)
+    results = search.search("мне плохо", top_k=3)
+    assert [r.media_id for r in results][:2] == [1, 2]
+    assert called and 2 in called[0]
+
+
+def test_shadow_ocr_does_not_promote_unrelated_visual_media(monkeypatch):
+    from app import search
+
+    _setup_multimodal_scores(
+        monkeypatch,
+        image_scores=[0.783, 0.777, 0.66],
+        text_scores=[0.765, 0.435, 0.60],
+        captions={1: "белая кошка", 2: "мh шлохо", 3: "другая картинка"},
+    )
+    original = [r.media_id for r in search.search("белая кошка", top_k=3)]
+    monkeypatch.setattr(
+        search, "_shadow_ocr_for_visual_candidates",
+        lambda ids: {2: "MHe ПЛОХО 2"}, raising=False,
+    )
+    assert [r.media_id for r in search.search("белая кошка", top_k=3)] == original

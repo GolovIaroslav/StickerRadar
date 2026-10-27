@@ -367,6 +367,37 @@ def ocr_text_match_score(query: str, ocr_text: str) -> float:
     return min(1.0, 0.65 * coverage + 0.25 * quality + phrase_bonus + state_bonus)
 
 
+def _shadow_ocr_for_visual_candidates(media_ids: list[int]) -> dict[int, str]:
+    """Read previously indexed alternate OCR without changing canonical records."""
+    if not media_ids:
+        return {}
+    import sqlite3
+    from contextlib import closing
+
+    placeholders = ",".join("?" for _ in media_ids)
+    try:
+        # Independent read-only connection: never initialize/migrate the DB here.
+        with closing(sqlite3.connect(
+            f"file:{config.DB_PATH.resolve()}?mode=ro", uri=True,
+        )) as conn:
+            rows = conn.execute(
+                f"""SELECT media_id, backend, text FROM ocr_shadow
+                    WHERE media_id IN ({placeholders})
+                      AND backend IN ('ppocrv5-eslav', 'ppocrv5-eslav-migration-v1')
+                    ORDER BY CASE WHEN backend='ppocrv5-eslav' THEN 0 ELSE 1 END""",
+                media_ids,
+            ).fetchall()
+    except sqlite3.Error as exc:
+        logging.getLogger(__name__).debug("Alternate OCR unavailable: %s", exc)
+        return {}
+
+    texts: dict[int, str] = {}
+    for media_id, _backend, caption in rows:
+        if caption and media_id not in texts:
+            texts[media_id] = caption
+    return texts
+
+
 def _fts_query_str(query: str, *, operator: str = "OR") -> str | None:
     clean = _FTS_SPECIAL.sub(" ", query)
     words = [
@@ -769,6 +800,25 @@ def search(
             score = ocr_text_match_score(query, ocr_text)
             if score >= 0.20:
                 ocr_lexical[media_id] = score
+
+    # Old GLM captions can be garbled while a separately stored PP-OCR
+    # transcription is legible. Only consult it for a few strong image hits;
+    # never promote an OCR-only coincidence or rewrite the production index.
+    if (
+        embedder.model_name == "google/embeddinggemma-2-gguf"
+        and len(query.split()) >= 2
+        and _ocr_tokens(query)
+        and vec_ranked
+        and image_best[vec_ranked[0]] >= 0.70
+    ):
+        threshold = max(0.69, image_best[vec_ranked[0]] - 0.06)
+        shortlist = [
+            mid for mid in vec_ranked[:32] if image_best[mid] >= threshold
+        ]
+        for mid, caption in _shadow_ocr_for_visual_candidates(shortlist).items():
+            alternate = ocr_text_match_score(query, caption)
+            if alternate >= 0.82 and alternate > ocr_lexical.get(mid, 0.0):
+                ocr_lexical[mid] = alternate
 
     fts_w = 2.0 if len(query.split()) <= 3 else 1.0
     text_sem_w = (
