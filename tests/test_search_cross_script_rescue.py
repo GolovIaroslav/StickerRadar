@@ -1,0 +1,160 @@
+"""OCR-script rescue must recover letter confusables, not invent word matches."""
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+
+@pytest.fixture
+def mixed_ocr_index(monkeypatch):
+    from app import db
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        CREATE TABLE media_items (
+            id INTEGER PRIMARY KEY, tg_document_id TEXT, media_kind TEXT,
+            sticker_format TEXT, local_path TEXT, bot_file_id TEXT,
+            bot_send_method TEXT, bot_cache_status TEXT, set_short_name TEXT,
+            set_title TEXT, emoji TEXT, is_installed INTEGER, is_saved_gif INTEGER,
+            is_favorite INTEGER, is_recent INTEGER, ocr_text TEXT, download_status TEXT
+        );
+        CREATE VIRTUAL TABLE media_ocr_fts USING fts5(
+            ocr_text, content='media_items', content_rowid='id'
+        );
+        CREATE VIRTUAL TABLE media_fts USING fts5(
+            set_title, set_short_name, emoji,
+            content='media_items', content_rowid='id'
+        );
+    """)
+    rows = {
+        101: "привет друг",
+        102: "привeт я коза",      # Latin e inside Cyrillic OCR
+        103: "cyka",
+        104: "сука",
+        105: "вот",              # Do not match Latin bot
+        106: "bot",
+        107: "вас",              # Do not match Latin bac
+        108: "bac",
+        109: "мне плохо",
+        110: "те плoxo",         # Latin oxo inside Cyrillic OCR
+        111: "плохошутишь",      # Prefix, not an exact normalized token
+        112: "привет",           # Inactive sticker
+    }
+    for mid, ocr in rows.items():
+        conn.execute(
+            """INSERT INTO media_items
+                (id,tg_document_id,media_kind,set_short_name,
+                 ocr_text,is_installed,is_saved_gif,is_favorite,is_recent,
+                 download_status)
+               VALUES (?,?,'sticker',?,?,?,0,0,0,'ok')""",
+            (mid, str(mid), f"pack_{mid}", ocr, int(mid != 112)),
+        )
+        conn.execute("INSERT INTO media_ocr_fts(rowid,ocr_text) VALUES (?,?)", (mid, ocr))
+        conn.execute(
+            "INSERT INTO media_fts(rowid,set_short_name) VALUES (?,?)",
+            (mid, f"pack_{mid}"),
+        )
+    conn.commit()
+    monkeypatch.setattr(db, "get_conn", lambda: conn)
+    yield conn
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("query", "literal", "rescued", "forbidden"),
+    [
+        ("привeт", 102, 101, (112, 103)),
+        ("плoxo", 110, 109, (111,)),
+        ("cyka", 103, 104, (105, 107)),
+    ],
+)
+def test_lexical_recovers_exact_normalized_ocr_words(
+    mixed_ocr_index, query, literal, rescued, forbidden,
+):
+    from app.search import search_lexical
+
+    results = search_lexical(query, top_k=30, active_only=True)
+    ids = [r.media_id for r in results]
+    assert ids[0] == literal
+    assert rescued in ids
+    assert all(mid not in ids for mid in forbidden)
+
+
+@pytest.mark.parametrize(
+    ("query", "actual", "forbidden"),
+    [
+        ("bot", 106, 105),
+        ("bac", 108, 107),
+    ],
+)
+def test_lexical_does_not_confuse_pure_latin_and_russian_words(
+    mixed_ocr_index, query, actual, forbidden,
+):
+    from app.search import search_lexical
+
+    ids = [r.media_id for r in search_lexical(query, top_k=30, active_only=True)]
+    assert ids[0] == actual
+    assert forbidden not in ids
+
+
+def test_no_new_fuzzy_matches_for_stopwords(mixed_ocr_index):
+    from app.search import search_lexical
+
+    assert search_lexical("как и в", top_k=30, active_only=True) == []
+
+
+def test_normalized_rescue_does_not_remove_existing_fuzzy_fallback(
+    mixed_ocr_index,
+):
+    from app.search import search_lexical
+
+    # No literal FTS hit for this alternate mixed spelling. Existing fuzzy
+    # matching must still include the inflected/merged prefix candidate.
+    ids = [
+        hit.media_id for hit in
+        search_lexical("плoхo", top_k=30, active_only=True)
+    ]
+    assert 109 in ids
+    assert 111 in ids
+    assert ids.index(109) < ids.index(111)
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "expected"),
+    [
+        ("cyka", "сука", True),
+        ("сука", "cyka", True),
+        ("привeт", "привет", True),
+        ("плoxo", "плохо", True),
+        ("hello", "hеllo", True),
+        ("bot", "вот", False),
+        ("вот", "bot", False),
+        ("bac", "вас", False),
+        ("вас", "bac", False),
+    ],
+)
+def test_cross_script_token_gate_has_negative_and_positive_controls(
+    left, right, expected,
+):
+    from app.search import _ocr_script_pair_allowed
+
+    assert _ocr_script_pair_allowed(left, right) is expected
+
+
+def test_mixed_script_multitoken_rescue_requires_all_content_words(
+    mixed_ocr_index,
+):
+    from app.search import _ocr_confusable_fts_matches
+
+    metadata = {
+        row["id"]: row for row in mixed_ocr_index.execute(
+            "SELECT id, ocr_text FROM media_items WHERE is_installed=1"
+        )
+    }
+    # This precise additional lane requires both words. The normal OR FTS
+    # lane may still show a partial match further down in the final results.
+    assert _ocr_confusable_fts_matches(
+        "привeт друг", metadata, set(metadata),
+    ) == [101]

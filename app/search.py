@@ -451,6 +451,66 @@ def _ocr_fts_ranked_ids(
         return []
 
 
+# This is a deliberately small romanization check for OCR homograph rescue,
+# not a general-purpose transliterator or a rewrite of stored OCR text.
+_OCR_LATIN_PHONETIC = {
+    "a": "а", "b": "б", "c": "с", "d": "д", "e": "е", "f": "ф",
+    "g": "г", "h": "х", "i": "и", "j": "й", "k": "к", "l": "л",
+    "m": "м", "n": "н", "o": "о", "p": "п", "q": "к", "r": "р",
+    "s": "с", "t": "т", "u": "у", "v": "в", "w": "в", "x": "кс",
+    "y": "у", "z": "з",
+}
+
+
+def _ocr_script_pair_allowed(left: str, right: str) -> bool:
+    """Refuse false whole-word Latin/Cyrillic collisions such as bot/вот."""
+    left_latin = bool(left) and all("a" <= ch <= "z" for ch in left)
+    right_latin = bool(right) and all("a" <= ch <= "z" for ch in right)
+    left_cyrillic = bool(left) and all("\u0400" <= ch <= "\u052f" for ch in left)
+    right_cyrillic = bool(right) and all("\u0400" <= ch <= "\u052f" for ch in right)
+    if left_latin and right_cyrillic:
+        return "".join(_OCR_LATIN_PHONETIC.get(ch, ch) for ch in left) == right
+    if right_latin and left_cyrillic:
+        return "".join(_OCR_LATIN_PHONETIC.get(ch, ch) for ch in right) == left
+    return True
+
+
+def _ocr_confusable_fts_matches(
+    query: str, metadata: dict[int, Any], eligible: set[int],
+) -> list[int]:
+    """Rescue literal Cyrillic OCR behind mixed-script or romanized query text.
+
+    Do not scan the full corpus. Ask the existing FTS5 index for a canonical
+    token spelling, then accept only whole-token, script-compatible matches.
+    """
+    meaningful = [
+        (word, _ocr_token_key(word))
+        for word in _ocr_normalize(query).split()
+        if _ocr_token_key(word) not in _OCR_STOPWORDS
+    ]
+    if not meaningful or not any(
+        len(word) >= 4 and any("a" <= ch <= "z" for ch in word)
+        and word != normalized
+        for word, normalized in meaningful
+    ):
+        return []
+    canonical = " ".join(key for _, key in meaningful)
+    ranked = _ocr_fts_ranked_ids(canonical, eligible, operator="AND")
+    out = []
+    for mid in ranked:
+        caption = _ocr_normalize(_ocr_caption(metadata[mid])).split()
+        if all(
+            any(
+                _ocr_token_key(candidate) == normalized
+                and _ocr_script_pair_allowed(word, candidate)
+                for candidate in caption
+            )
+            for word, normalized in meaningful
+        ):
+            out.append(mid)
+    return out
+
+
 def _rrf_fuse_weighted(lists: list[tuple[list[int], float]], k: int = 60) -> dict[int, float]:
     scores: dict[int, float] = {}
     for ranked, weight in lists:
@@ -559,11 +619,18 @@ def search_lexical(
     scores = _rrf_fuse_weighted([
         (ocr_and, 2.0), (meta_and, 1.5), (ocr_or, 0.25), (meta_or, 0.15),
     ])
+    had_literal_fts = bool(scores)
+    for rank, mid in enumerate(
+        _ocr_confusable_fts_matches(query, metadata, eligible), start=1,
+    ):
+        # Literal FTS remains stronger. Only fill gaps from OCR confusables,
+        # never promote the new lane above existing exact-text evidence.
+        scores.setdefault(mid, 1.0 / (60 + rank))
 
     # Do not run O(all OCR text) fuzzy comparisons for ordinary FTS hits.
     # Fuzzy is a tie-breaker among lexical candidates; a full scan is only
     # justified when FTS returned no documents at all.
-    fuzzy_ids = scores if scores else metadata
+    fuzzy_ids = scores if had_literal_fts else metadata
     for mid in fuzzy_ids:
         row = metadata[mid]
         text = row["ocr_text"] or ""
