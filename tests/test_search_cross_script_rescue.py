@@ -158,3 +158,35 @@ def test_mixed_script_multitoken_rescue_requires_all_content_words(
     assert _ocr_confusable_fts_matches(
         "привeт друг", metadata, set(metadata),
     ) == [101]
+
+
+@pytest.mark.parametrize(
+    ("query", "literal", "rescued", "forbidden"),
+    [
+        ("привет", 101, 102, (112, 106)),
+        ("сука", 104, 103, (106, 108)),
+        ("вот", 105, None, (106,)),
+        ("вас", 107, None, (108,)),
+    ],
+)
+def test_reverse_script_rescue_preserves_literal_priority(
+    mixed_ocr_index, query, literal, rescued, forbidden,
+):
+    from app.search import search_lexical
+
+    ids = [x.media_id for x in search_lexical(query, 30, active_only=True)]
+    assert ids[0] == literal
+    if rescued is not None:
+        assert rescued in ids
+    assert all(mid not in ids for mid in forbidden)
+
+
+def test_reverse_script_rescue_requires_all_meaningful_words(mixed_ocr_index):
+    from app.search import _ocr_reverse_confusable_matches
+
+    metadata = {
+        r["id"]: r for r in mixed_ocr_index.execute(
+            "SELECT id, ocr_text FROM media_items WHERE is_installed=1"
+        )
+    }
+    assert _ocr_reverse_confusable_matches("привет друг", metadata, set(metadata)) == []

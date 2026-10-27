@@ -511,6 +511,75 @@ def _ocr_confusable_fts_matches(
     return out
 
 
+# Inverse of the existing OCR visual-lookalike table. Latin phonetic words
+# still have to pass _ocr_script_pair_allowed, so bot != вот.
+_OCR_CYR_LOOKALIKE = {value: chr(key) for key, value in _OCR_LOOKALIKE.items()}
+
+
+def _ocr_reverse_confusable_matches(
+    query: str, metadata: dict[int, Any], eligible: set[int],
+) -> list[int]:
+    """Recover Cyrillic queries matching mixed/Latin OCR with bounded FTS5 ORs."""
+    from itertools import product
+
+    words = [
+        word for word in _ocr_normalize(query).split()
+        if len(word) >= 4 and _ocr_token_key(word) not in _OCR_STOPWORDS
+    ]
+    if not words or len(words) > 3 or not all(
+        all("\u0400" <= ch <= "\u052f" for ch in word) for word in words
+    ):
+        return []
+
+    groups: list[list[str]] = []
+    total_terms = 0
+    for word in words:
+        choices = [
+            (ch, _OCR_CYR_LOOKALIKE[ch]) if ch in _OCR_CYR_LOOKALIKE else (ch,)
+            for ch in word
+        ]
+        possibilities = 1
+        for option in choices:
+            possibilities *= len(option)
+        if possibilities > 32:
+            return []
+        variants = ["".join(chars) for chars in product(*choices)]
+        groups.append(variants)
+        total_terms += len(variants)
+    if total_terms > 64 or total_terms == len(groups):
+        return []
+
+    expression = " AND ".join(
+        "(" + " OR ".join(f'"{variant}"' for variant in group) + ")"
+        for group in groups
+    )
+    try:
+        rows = db.get_conn().execute(
+            "SELECT rowid FROM media_ocr_fts "
+            "WHERE media_ocr_fts MATCH ? ORDER BY rank",
+            (expression,),
+        ).fetchall()
+    except Exception:
+        return []
+
+    out: list[int] = []
+    for row in rows:
+        mid = row[0]
+        if mid not in eligible:
+            continue
+        tokens = _ocr_normalize(_ocr_caption(metadata[mid])).split()
+        if all(
+            any(
+                _ocr_token_key(token) == _ocr_token_key(word)
+                and _ocr_script_pair_allowed(word, token)
+                for token in tokens
+            )
+            for word in words
+        ) and not all(word in tokens for word in words):
+            out.append(mid)
+    return out
+
+
 def _rrf_fuse_weighted(lists: list[tuple[list[int], float]], k: int = 60) -> dict[int, float]:
     scores: dict[int, float] = {}
     for ranked, weight in lists:
@@ -625,6 +694,11 @@ def search_lexical(
     ):
         # Literal FTS remains stronger. Only fill gaps from OCR confusables,
         # never promote the new lane above existing exact-text evidence.
+        scores.setdefault(mid, 1.0 / (60 + rank))
+
+    for rank, mid in enumerate(
+        _ocr_reverse_confusable_matches(query, metadata, eligible), start=1,
+    ):
         scores.setdefault(mid, 1.0 / (60 + rank))
 
     # Do not run O(all OCR text) fuzzy comparisons for ordinary FTS hits.
