@@ -38,6 +38,11 @@ _sync_lock = asyncio.Lock()
 # button_msg_id → (query, candidate_cursor, already_shown)
 _more_state: dict[int, tuple[str, int, int]] = {}
 _MORE_STATE_MAX = 200
+# (chat_id, button_message_id) -> (ranked reply candidates, cursor, shown)
+_reply_more_state: dict[tuple[int, int], tuple[list, int, int]] = {}
+_REPLY_MORE_STATE_MAX = 200
+_REPLY_PAGE_SIZE = 10
+_REPLY_CANDIDATE_LIMIT = 50
 
 
 def _acquire_sync_disk_lock() -> int | None:
@@ -448,19 +453,74 @@ def _reply_send_candidates(results: list, chat_id: int) -> list:
     recent_ids = db.recent_sent_media(chat_id)
     recent_packs = db.recent_sent_packs(chat_id)
     cooldown_ids = db.recent_sent_media_minutes(chat_id)
+    eligible = [item for item in results if item.media_id not in cooldown_ids]
     fresh = [
-        item for item in results
+        item for item in eligible
         if item.media_id not in recent_ids
         and (not item.set_short_name or item.set_short_name not in recent_packs)
     ]
+    older = [item for item in eligible if item not in fresh]
     if not fresh:
-        return [item for item in results if item.media_id not in cooldown_ids][:1]
+        return older
     best = results[0]
     # A clear relevance gap beats a seven-day history veto, but never the
     # short cooldown for the exact same media.
-    if best.media_id not in cooldown_ids and best.score >= fresh[0].score + 0.05:
-        return [best, *[item for item in fresh if item.media_id != best.media_id]][:10]
-    return fresh[:10]
+    if best in older and best.score >= fresh[0].score + 0.05:
+        older.remove(best)
+        return [best, *fresh, *older]
+    return [*fresh, *older]
+
+
+async def _send_reply_page(
+    bot: Bot, chat_id: int, candidates: list, cursor: int = 0,
+) -> tuple[int, int, bool, Any]:
+    """Send up to ten distinct reactions from the frozen ranked pool."""
+    from app.sender import DeliveryDiagnostics, select_sendable_page, send_results
+
+    report = DeliveryDiagnostics()
+    next_cursor = cursor
+    sent_total = 0
+    while sent_total < _REPLY_PAGE_SIZE and next_cursor < len(candidates):
+        batch, next_cursor = select_sendable_page(
+            candidates, cursor=next_cursor,
+            page_size=_REPLY_PAGE_SIZE - sent_total,
+            recent_media_ids=set(), recent_packs=set(),
+        )
+        if not batch:
+            break
+        sent = await send_results(
+            bot, chat_id, batch, exclude_recent=False, diagnostics=report,
+        )
+        sent_total += sent
+        # Do not exhaust the collection after a Bot API outage or a failed
+        # history write. A partial send can still refill from later results.
+        if sent == 0 or report.persistence_failures:
+            break
+    has_more = next_cursor < len(candidates) and not report.persistence_failures
+    return sent_total, next_cursor, has_more, report
+
+
+def _reply_more_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Ещё 10 ответок", callback_data="reply_more"),
+    ]])
+
+
+def _remember_reply_page(
+    chat_id: int, message_id: int, candidates: list, cursor: int, shown: int,
+) -> None:
+    _reply_more_state[(chat_id, message_id)] = (candidates, cursor, shown)
+    if len(_reply_more_state) > _REPLY_MORE_STATE_MAX:
+        _reply_more_state.pop(next(iter(_reply_more_state)))
+
+
+async def _send_reply_more_button(
+    bot: Bot, chat_id: int, candidates: list, cursor: int, shown: int,
+) -> None:
+    msg = await bot.send_message(
+        chat_id, f"Показано ответок: {shown}", reply_markup=_reply_more_markup(),
+    )
+    _remember_reply_page(chat_id, msg.message_id, candidates, cursor, shown)
 
 
 @router.message(F.sticker | F.animation | F.document | F.reply_to_message.sticker | F.reply_to_message.animation | F.reply_to_message.document)
@@ -482,12 +542,11 @@ async def handle_reply_media(message: Message, bot: Bot) -> None:
             await bot.download(media, destination=incoming)
             from app.inbound_media import analyze_incoming_media
             results, ocr_text = await asyncio.get_running_loop().run_in_executor(
-                None, analyze_incoming_media, incoming, Path(temp), 10
+                None, analyze_incoming_media, incoming, Path(temp), _REPLY_CANDIDATE_LIMIT
             )
         if not results:
             await status.edit_text("Не нашёл достаточно сильных ответочек в индексированной коллекции.")
             return
-        from app.sender import DeliveryDiagnostics, send_results
         try:
             candidates = _reply_send_candidates(results, message.chat.id)
         except sqlite3.Error:
@@ -502,10 +561,8 @@ async def handle_reply_media(message: Message, bot: Bot) -> None:
                 "Подходящие ответки уже отправлялись за последние 15 минут. Попробуй позже."
             )
             return
-        diagnostics = DeliveryDiagnostics()
-        sent = await send_results(
+        sent, cursor, has_more, diagnostics = await _send_reply_page(
             bot, message.chat.id, candidates,
-            exclude_recent=False, diagnostics=diagnostics,
         )
         if sent == 0:
             await status.edit_text(_reply_delivery_error(diagnostics))
@@ -519,7 +576,12 @@ async def handle_reply_media(message: Message, bot: Bot) -> None:
             f"Готово: {sent} разных ответочек. Я искал реакцию, а не дубликаты сюжета."
             f"{history_note}{text_note}",
             parse_mode="HTML",
+            reply_markup=_reply_more_markup() if has_more else None,
         )
+        if has_more:
+            _remember_reply_page(
+                message.chat.id, status.message_id, candidates, cursor, sent,
+            )
     except Exception as exc:
         log.exception("Reply-media analysis error")
         await status.edit_text(f"Не удалось разобрать медиа: {exc}")
@@ -658,6 +720,43 @@ async def handle_query(message: Message, bot: Bot) -> None:
     query = message.text.strip()
     if query:
         await _run_query(message, bot, query)
+
+
+@router.callback_query(F.data == "reply_more")
+async def handle_reply_more(callback: CallbackQuery, bot: Bot) -> None:
+    """Page the same ranked reaction list without reprocessing the sticker."""
+    if callback.from_user is None or callback.from_user.id != config.OWNER_USER_ID:
+        return
+    if callback.message is None:
+        await callback.answer("Сессия ответок истекла.")
+        return
+    chat_id = callback.message.chat.id
+    key = (chat_id, callback.message.message_id)
+    state = _reply_more_state.pop(key, None)
+    if state is None:
+        await callback.answer("Сессия ответок истекла. Отправь стикер ещё раз.")
+        return
+    candidates, cursor, shown = state
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        log.debug("Could not remove used reply-page button", exc_info=True)
+
+    try:
+        sent, next_cursor, has_more, report = await _send_reply_page(
+            bot, chat_id, candidates, cursor,
+        )
+    except Exception:
+        log.exception("Reply pagination failed")
+        await bot.send_message(chat_id, "Не удалось отправить следующую страницу ответок.")
+        return
+    if not sent:
+        await bot.send_message(chat_id, _reply_delivery_error(report))
+    elif has_more:
+        await _send_reply_more_button(
+            bot, chat_id, candidates, next_cursor, shown + sent,
+        )
 
 
 @router.callback_query(F.data == "more")
