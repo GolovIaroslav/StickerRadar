@@ -44,3 +44,20 @@ def test_select_visual_target_rejects_non_gif_document():
     pdf = SimpleNamespace(mime_type="application/pdf", file_name="not-a-gif.pdf")
     message = SimpleNamespace(sticker=None, animation=None, document=pdf, reply_to_message=None)
     assert _select_visual_target(message) is None
+
+
+
+def test_reply_reuses_ranked_results_when_all_packs_recent(monkeypatch):
+    from app import bot
+    from app.search import SearchResult
+
+    def result(mid):
+        return SearchResult(mid, str(mid), "sticker", "static", None,
+                            "cached", "sticker", "cached", f"pack-{mid}",
+                            None, None, False, False, 1.0)
+    candidates = [result(i) for i in range(1, 4)]
+    monkeypatch.setattr(bot.db, "recent_sent_media", lambda *_args: {1, 2, 3})
+    monkeypatch.setattr(bot.db, "recent_sent_packs", lambda *_args: {"pack-1", "pack-2", "pack-3"})
+    selected = bot._reply_send_candidates(candidates, 9)
+    assert selected and len(selected) <= 3
+    assert len({x.set_short_name for x in selected}) == len(selected)

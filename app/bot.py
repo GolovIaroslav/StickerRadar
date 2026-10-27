@@ -419,6 +419,21 @@ def _inbound_suffix(media: Sticker | Animation | Document) -> str:
     return ".gif"
 
 
+def _reply_send_candidates(results: list, chat_id: int) -> list:
+    """Prefer new packs; when exhausted, reuse at most one old reaction."""
+    recent_ids = db.recent_sent_media(chat_id)
+    recent_packs = db.recent_sent_packs(chat_id)
+    fresh = [
+        item for item in results
+        if item.media_id not in recent_ids
+        and (not item.set_short_name or item.set_short_name not in recent_packs)
+    ]
+    if fresh:
+        return fresh
+    not_same = [item for item in results if item.media_id not in recent_ids]
+    return (not_same or results)[:1]
+
+
 @router.message(F.sticker | F.animation | F.document | F.reply_to_message.sticker | F.reply_to_message.animation | F.reply_to_message.document)
 async def handle_reply_media(message: Message, bot: Bot) -> None:
     """Return up to ten diverse local-library reactions to incoming or replied-to media."""
@@ -444,9 +459,10 @@ async def handle_reply_media(message: Message, bot: Bot) -> None:
             await status.edit_text("Не нашёл достаточно сильных ответочек в индексированной коллекции.")
             return
         from app.sender import send_results
-        sent = await send_results(bot, message.chat.id, results)
+        candidates = _reply_send_candidates(results, message.chat.id)
+        sent = await send_results(bot, message.chat.id, candidates, exclude_recent=False)
         if sent == 0:
-            await status.edit_text("Ответочки нашлись, но Telegram не смог их отправить.")
+            await status.edit_text("Ответочки найдены, но отправка не удалась. Проверь журнал бота.")
             return
         text_note = f" Текст: <code>{escape(ocr_text[:160])}</code>" if ocr_text else ""
         await status.edit_text(
