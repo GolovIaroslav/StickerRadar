@@ -190,3 +190,75 @@ def test_reverse_script_rescue_requires_all_meaningful_words(mixed_ocr_index):
         )
     }
     assert _ocr_reverse_confusable_matches("привет друг", metadata, set(metadata)) == []
+
+
+def _add_typo_fixture(conn, mid: int, ocr: str) -> None:
+    conn.execute(
+        """INSERT INTO media_items
+           (id,tg_document_id,media_kind,set_short_name,ocr_text,
+            is_installed,is_saved_gif,is_favorite,is_recent,download_status)
+           VALUES (?,?,'sticker',?,?,1,0,0,0,'ok')""",
+        (mid, str(mid), f"typo_{mid}", ocr),
+    )
+    conn.execute(
+        "INSERT INTO media_ocr_fts(rowid,ocr_text) VALUES (?,?)", (mid, ocr)
+    )
+    conn.execute(
+        "INSERT INTO media_fts(rowid,set_short_name) VALUES (?,?)",
+        (mid, f"typo_{mid}"),
+    )
+    conn.commit()
+
+
+@pytest.mark.parametrize(
+    ("typo", "caption"),
+    [
+        ("грпупу", "группу"),
+        ("пораьнше", "пораньше"),
+        ("пиштие", "пишите"),
+    ],
+)
+def test_single_word_internal_typo_rescued_after_empty_fts(
+    mixed_ocr_index, typo, caption,
+):
+    from app.search import search_lexical
+
+    _add_typo_fixture(mixed_ocr_index, 120, caption)
+    ids = [r.media_id for r in search_lexical(typo, 30, active_only=True)]
+    assert 120 in ids[:10]
+
+
+def test_literal_fts_blocks_weak_edit_distance_override(mixed_ocr_index):
+    from app.search import search_lexical
+
+    _add_typo_fixture(mixed_ocr_index, 120, "группу")
+    _add_typo_fixture(mixed_ocr_index, 121, "грпупу")
+    ids = [r.media_id for r in search_lexical("грпупу", 30, active_only=True)]
+    assert ids[0] == 121
+    assert 120 not in ids
+
+
+def test_typo_prefix_rescue_requires_one_long_word(mixed_ocr_index):
+    from app.search import _ocr_one_edit_fts_matches
+
+    _add_typo_fixture(mixed_ocr_index, 120, "группу")
+    meta = {
+        r["id"]: r for r in mixed_ocr_index.execute(
+            "SELECT id,ocr_text FROM media_items WHERE is_installed=1"
+        )
+    }
+    assert not _ocr_one_edit_fts_matches("грпуп", meta, set(meta))
+    assert _ocr_one_edit_fts_matches("не грпупу", meta, set(meta))
+    assert not _ocr_one_edit_fts_matches("грпупу привет", meta, set(meta))
+    assert not _ocr_one_edit_fts_matches("грпума", meta, set(meta))
+
+
+def test_one_edit_gate_rejects_two_typos_and_identical_words():
+    from app.search import _ocr_within_one_edit
+
+    assert _ocr_within_one_edit("привте", "привет")  # adjacent swap
+    assert _ocr_within_one_edit("памогите", "помогите")  # substitution
+    assert _ocr_within_one_edit("помоги", "помогит")  # insertion
+    assert not _ocr_within_one_edit("памагите", "помогите")  # two changes
+    assert not _ocr_within_one_edit("привет", "привет")  # not an edit
+    assert not _ocr_within_one_edit("привет", "превед")  # multiple changes

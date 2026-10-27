@@ -580,6 +580,71 @@ def _ocr_reverse_confusable_matches(
     return out
 
 
+def _ocr_within_one_edit(left: str, right: str) -> bool:
+    """Exactly one insertion, deletion, substitution or adjacent swap."""
+    if left == right or abs(len(left) - len(right)) > 1:
+        return False
+    if len(left) == len(right):
+        different = [i for i in range(len(left)) if left[i] != right[i]]
+        return (
+            len(different) == 1
+            or (
+                len(different) == 2
+                and different[1] == different[0] + 1
+                and left[different[0]] == right[different[1]]
+                and left[different[1]] == right[different[0]]
+            )
+        )
+    if len(left) < len(right):
+        left, right = right, left
+    return any(left[:i] + left[i + 1:] == right for i in range(len(left)))
+
+
+def _ocr_one_edit_fts_matches(
+    query: str, metadata: dict[int, Any], eligible: set[int],
+) -> list[int]:
+    """Bounded long-word typo rescue without scanning every OCR string."""
+    meaningful = [
+        _ocr_token_key(word) for word in _ocr_normalize(query).split()
+        if _ocr_token_key(word) not in _OCR_STOPWORDS
+    ]
+    if len(meaningful) != 1:
+        return []
+    word = meaningful[0]
+    if not 6 <= len(word) <= 24 or not all(
+        "\u0400" <= ch <= "\u052f" for ch in word
+    ):
+        return []
+    try:
+        rows = db.get_conn().execute(
+            """SELECT rowid FROM media_ocr_fts WHERE media_ocr_fts MATCH ?
+               ORDER BY rank LIMIT 501""",
+            (f'"{word[:2]}"*',),
+        ).fetchall()
+    except Exception:
+        return []
+    if len(rows) > 500:
+        return []
+
+    found: list[int] = []
+    for (mid,) in rows:
+        if mid not in eligible:
+            continue
+        tokens = [
+            _ocr_token_key(raw) for raw in _ocr_normalized_line(
+                _ocr_caption(metadata[mid])
+            ).split()
+        ]
+        if any(
+            len(token) >= 6 and _ocr_within_one_edit(word, token)
+            for token in tokens
+        ):
+            found.append(mid)
+            if len(found) >= 20:
+                break
+    return found
+
+
 def _rrf_fuse_weighted(lists: list[tuple[list[int], float]], k: int = 60) -> dict[int, float]:
     scores: dict[int, float] = {}
     for ranked, weight in lists:
@@ -733,6 +798,12 @@ def search_lexical(
                 )
                 if quality >= 0.70:
                     scores[mid] = 0.001 * quality
+
+    # Preserve the entire original fuzzy fallback first. A weak, single-word
+    # edit rescue only fills remaining gaps when literal FTS found nothing.
+    if not had_literal_fts:
+        for mid in _ocr_one_edit_fts_matches(query, metadata, eligible):
+            scores.setdefault(mid, 0.0065)
 
     results: list[SearchResult] = []
     pack_count: dict[str, int] = {}
