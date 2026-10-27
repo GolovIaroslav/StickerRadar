@@ -384,6 +384,19 @@ def recent_sent_media(chat_id: int | str, *, limit: int = 100, days: int = 7) ->
     return {int(row["media_id"]) for row in rows}
 
 
+def recent_sent_media_minutes(
+    chat_id: int | str, *, minutes: int = 15, limit: int = 100,
+) -> set[int]:
+    """Short cooldown for reply mode, independent of the seven-day history."""
+    rows = get_conn().execute(
+        """SELECT media_id FROM sent_media_history
+           WHERE chat_id=? AND sent_at >= datetime('now', ?)
+           ORDER BY sent_at DESC LIMIT ?""",
+        (str(chat_id), f"-{max(1, minutes)} minutes", max(1, limit)),
+    ).fetchall()
+    return {int(row["media_id"]) for row in rows}
+
+
 def recent_sent_packs(chat_id: int | str, *, limit: int = 100, days: int = 7) -> set[str]:
     rows = get_conn().execute(
         """SELECT mi.set_short_name FROM sent_media_history sh

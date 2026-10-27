@@ -441,18 +441,25 @@ def _reply_delivery_error(report: Any) -> str:
 
 
 def _reply_send_candidates(results: list, chat_id: int) -> list:
-    """Prefer new packs; when exhausted, reuse at most one old reaction."""
+    """Favor novelty, but preserve a much stronger topical reply after cooldown."""
+    if not results:
+        return []
     recent_ids = db.recent_sent_media(chat_id)
     recent_packs = db.recent_sent_packs(chat_id)
+    cooldown_ids = db.recent_sent_media_minutes(chat_id)
     fresh = [
         item for item in results
         if item.media_id not in recent_ids
         and (not item.set_short_name or item.set_short_name not in recent_packs)
     ]
-    if fresh:
-        return fresh
-    not_same = [item for item in results if item.media_id not in recent_ids]
-    return (not_same or results)[:1]
+    if not fresh:
+        return [next((item for item in results if item.media_id not in cooldown_ids), results[0])]
+    best = results[0]
+    # A clear relevance gap beats a seven-day history veto, but never the
+    # short cooldown for the exact same media.
+    if best.media_id not in cooldown_ids and best.score >= fresh[0].score + 0.05:
+        return [best, *[item for item in fresh if item.media_id != best.media_id]][:10]
+    return fresh[:10]
 
 
 @router.message(F.sticker | F.animation | F.document | F.reply_to_message.sticker | F.reply_to_message.animation | F.reply_to_message.document)

@@ -61,6 +61,7 @@ def test_reply_reuses_ranked_results_when_all_packs_recent(monkeypatch):
     candidates = [result(i) for i in range(1, 4)]
     monkeypatch.setattr(bot.db, "recent_sent_media", lambda *_args: {1, 2, 3})
     monkeypatch.setattr(bot.db, "recent_sent_packs", lambda *_args: {"pack-1", "pack-2", "pack-3"})
+    monkeypatch.setattr(bot.db, "recent_sent_media_minutes", lambda *_args: set())
     selected = bot._reply_send_candidates(candidates, 9)
     assert selected and len(selected) <= 3
     assert len({x.set_short_name for x in selected}) == len(selected)
@@ -107,6 +108,7 @@ async def test_reply_handler_fake_bot_reports_actual_delivery(monkeypatch, rejec
     monkeypatch.setattr(bot_module.db, "count_embeddings_for_model", lambda *_: 1)
     monkeypatch.setattr(bot_module.db, "recent_sent_media", lambda *_: {7})
     monkeypatch.setattr(bot_module.db, "recent_sent_packs", lambda *_: {"pack7"})
+    monkeypatch.setattr(bot_module.db, "recent_sent_media_minutes", lambda *_: set())
     recorded = []
     monkeypatch.setattr(
         bot_module.db, "record_sent_media", lambda *args: recorded.append(args),
@@ -157,3 +159,35 @@ async def test_reply_handler_fake_bot_reports_actual_delivery(monkeypatch, rejec
     else:
         assert recorded == [(77, 7)]
         assert "Готово: 1" in status.last
+
+
+
+@pytest.mark.parametrize(
+    ("leading_score", "cooldown", "expected"),
+    [(0.535, False, 1), (0.535, True, 2), (0.465, False, 2)],
+)
+def test_reply_history_allows_clear_outlier_without_immediate_repeats(
+    monkeypatch, leading_score, cooldown, expected,
+):
+    from app import bot
+    from app.search import SearchResult
+
+    def media(mid, score):
+        return SearchResult(
+            mid, str(mid), "sticker", "static", None,
+            f"cached-{mid}", "sticker", "cached",
+            f"pack-{mid}", None, None, False, False, score,
+        )
+
+    monkeypatch.setattr(bot.db, "recent_sent_media", lambda *_: {1})
+    monkeypatch.setattr(bot.db, "recent_sent_packs", lambda *_: {"pack-1"})
+    monkeypatch.setattr(
+        bot.db, "recent_sent_media_minutes",
+        lambda *_args, **_kwargs: {1} if cooldown else set(),
+        raising=False,
+    )
+    results = [media(1, leading_score), media(2, 0.453), media(3, 0.440)]
+    selected = bot._reply_send_candidates(results, 77)
+    assert selected
+    assert selected[0].media_id == expected
+    assert len(selected) <= len(results)
