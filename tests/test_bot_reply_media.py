@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 
 def _message(*, animated: bool = False, video: bool = False, filename: str | None = None):
@@ -61,3 +64,96 @@ def test_reply_reuses_ranked_results_when_all_packs_recent(monkeypatch):
     selected = bot._reply_send_candidates(candidates, 9)
     assert selected and len(selected) <= 3
     assert len({x.set_short_name for x in selected}) == len(selected)
+
+
+
+def test_reply_delivery_failure_message_matches_local_or_remote_reason():
+    from app.bot import _reply_delivery_error
+    from app.sender import DeliveryDiagnostics
+
+    assert "истори" in _reply_delivery_error(
+        DeliveryDiagnostics(skipped_history=10)
+    ).lower()
+    assert "файл" in _reply_delivery_error(
+        DeliveryDiagnostics(attempted=1, failures={"missing_file": 1})
+    ).lower()
+    assert "сети" in _reply_delivery_error(
+        DeliveryDiagnostics(attempted=1, failures={"network_error": 1})
+    ).lower()
+    assert "telegram" in _reply_delivery_error(
+        DeliveryDiagnostics(attempted=1, failures={"telegram_rejection": 1})
+    ).lower()
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject_api", [False, True])
+async def test_reply_handler_fake_bot_reports_actual_delivery(monkeypatch, reject_api):
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import SendSticker
+
+    from app import bot as bot_module
+    from app import inbound_media
+    from app.search import SearchResult
+
+    item = SearchResult(
+        media_id=7, tg_document_id="7", media_kind="sticker",
+        sticker_format="static", local_path=None, bot_file_id="cached-sticker",
+        bot_send_method="sticker", bot_cache_status="cached",
+        set_short_name="pack7", set_title="pack7", emoji=None,
+        is_favorite=False, is_recent=False, score=1.0,
+    )
+    monkeypatch.setattr(bot_module.config, "OWNER_USER_ID", 77)
+    monkeypatch.setattr(bot_module.db, "count_embeddings_for_model", lambda *_: 1)
+    monkeypatch.setattr(bot_module.db, "recent_sent_media", lambda *_: {7})
+    monkeypatch.setattr(bot_module.db, "recent_sent_packs", lambda *_: {"pack7"})
+    recorded = []
+    monkeypatch.setattr(
+        bot_module.db, "record_sent_media", lambda *args: recorded.append(args),
+    )
+    monkeypatch.setattr(
+        inbound_media, "analyze_incoming_media", lambda *_args: ([item], "мне плохо"),
+    )
+
+    class FakeStatus:
+        last = ""
+
+        async def edit_text(self, text, **_kwargs):
+            self.last = text
+
+    status = FakeStatus()
+
+    class FakeMessage:
+        from_user = SimpleNamespace(id=77)
+        chat = SimpleNamespace(id=77)
+        sticker = SimpleNamespace(is_animated=False, is_video=False)
+        animation = None
+        document = None
+        reply_to_message = None
+
+        async def answer(self, *_args, **_kwargs):
+            return status
+
+    class FakeBot:
+        calls = 0
+
+        async def download(self, _media, destination):
+            Path(destination).write_bytes(b"synthetic")
+
+        async def send_sticker(self, chat_id, sticker, **_kwargs):
+            self.calls += 1
+            if reject_api:
+                raise TelegramBadRequest(
+                    SendSticker(chat_id=chat_id, sticker=sticker), "chat not found",
+                )
+            return SimpleNamespace()
+
+    client = FakeBot()
+    await bot_module.handle_reply_media(FakeMessage(), client)
+    assert client.calls == 1
+    if reject_api:
+        assert not recorded
+        assert "Telegram отклонил" in status.last
+    else:
+        assert recorded == [(77, 7)]
+        assert "Готово: 1" in status.last

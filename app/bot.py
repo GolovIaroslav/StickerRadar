@@ -419,6 +419,27 @@ def _inbound_suffix(media: Sticker | Animation | Document) -> str:
     return ".gif"
 
 
+def _reply_delivery_error(report: Any) -> str:
+    if report.attempted == 0:
+        if report.skipped_history:
+            return "Ответочки найдены, но пропущены историей отправок. Telegram не вызывался."
+        return "Ответочки отфильтрованы локально. Telegram не вызывался."
+    descriptions = {
+        "missing_file": "нет локального файла",
+        "telegram_rejection": "Telegram отклонил запрос",
+        "network_error": "ошибка сети",
+        "telegram_server_error": "ошибка сервера Telegram",
+        "telegram_rate_limit": "лимит Telegram",
+        "local_error": "локальная ошибка",
+        "unknown_failure": "причина неизвестна",
+    }
+    summary = ", ".join(
+        f"{description}: {report.failures[key]}"
+        for key, description in descriptions.items() if report.failures.get(key)
+    )
+    return f"Ответочки найдены, но не отправлены. Причины: {summary or 'не установлены'}."
+
+
 def _reply_send_candidates(results: list, chat_id: int) -> list:
     """Prefer new packs; when exhausted, reuse at most one old reaction."""
     recent_ids = db.recent_sent_media(chat_id)
@@ -458,11 +479,15 @@ async def handle_reply_media(message: Message, bot: Bot) -> None:
         if not results:
             await status.edit_text("Не нашёл достаточно сильных ответочек в индексированной коллекции.")
             return
-        from app.sender import send_results
+        from app.sender import DeliveryDiagnostics, send_results
         candidates = _reply_send_candidates(results, message.chat.id)
-        sent = await send_results(bot, message.chat.id, candidates, exclude_recent=False)
+        diagnostics = DeliveryDiagnostics()
+        sent = await send_results(
+            bot, message.chat.id, candidates,
+            exclude_recent=False, diagnostics=diagnostics,
+        )
         if sent == 0:
-            await status.edit_text("Ответочки найдены, но отправка не удалась. Проверь журнал бота.")
+            await status.edit_text(_reply_delivery_error(diagnostics))
             return
         text_note = f" Текст: <code>{escape(ocr_text[:160])}</code>" if ocr_text else ""
         await status.edit_text(

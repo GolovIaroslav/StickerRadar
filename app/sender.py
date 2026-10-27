@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from aiogram import Bot
 from aiogram.exceptions import (
+    TelegramAPIError,
     TelegramBadRequest,
     TelegramNetworkError,
     TelegramRetryAfter,
@@ -24,6 +26,36 @@ from app import config, db
 from app.search import SearchResult
 
 log = logging.getLogger(__name__)
+
+
+@dataclass
+class DeliveryDiagnostics:
+    attempted: int = 0
+    skipped_history: int = 0
+    skipped_duplicate: int = 0
+    failures: dict[str, int] = field(default_factory=dict)
+
+    def record_failure(self, reason: str) -> None:
+        self.failures[reason] = self.failures.get(reason, 0) + 1
+
+
+def _failure_reason(exc: Exception) -> str:
+    if isinstance(exc, TelegramNetworkError):
+        return "network_error"
+    if isinstance(exc, TelegramRetryAfter):
+        return "telegram_rate_limit"
+    if isinstance(exc, TelegramServerError):
+        return "telegram_server_error"
+    if isinstance(exc, TelegramAPIError):
+        return "telegram_rejection"
+    if isinstance(exc, FileNotFoundError):
+        return "missing_file"
+    return "local_error"
+
+
+def _note_failure(reasons: list[str] | None, reason: str) -> None:
+    if reasons is not None:
+        reasons.append(reason)
 
 
 async def _retry_transient_send(send: Callable[[], Awaitable[Any]]) -> Any:
@@ -66,25 +98,36 @@ def _pack_markup(result: SearchResult) -> InlineKeyboardMarkup | None:
     return InlineKeyboardMarkup(inline_keyboard=[[button]])
 
 
-async def send_result(bot: Bot, chat_id: int, result: SearchResult) -> bool:
+async def send_result(
+    bot: Bot, chat_id: int, result: SearchResult,
+    *, failure_reasons: list[str] | None = None,
+) -> bool:
     """
     Send a single SearchResult to chat_id.
     Returns True on success, False on failure.
     """
     if result.bot_cache_status == "cached" and result.bot_file_id:
-        success = await _send_cached(bot, chat_id, result)
+        success = await _send_cached(
+            bot, chat_id, result, failure_reasons=failure_reasons,
+        )
         if success is not False:
             return success is True
         # Only an invalid cached file ID should fall through to an upload.
 
     if result.local_path and Path(result.local_path).exists():
-        return await _send_upload(bot, chat_id, result)
+        return await _send_upload(
+            bot, chat_id, result, failure_reasons=failure_reasons,
+        )
 
     log.warning("No file to send for media_id=%s", result.media_id)
+    _note_failure(failure_reasons, "missing_file")
     return False
 
 
-async def _send_cached(bot: Bot, chat_id: int, result: SearchResult) -> bool | None:
+async def _send_cached(
+    bot: Bot, chat_id: int, result: SearchResult,
+    *, failure_reasons: list[str] | None = None,
+) -> bool | None:
     markup = _pack_markup(result)
     try:
         if result.bot_send_method == "sticker":
@@ -101,13 +144,18 @@ async def _send_cached(bot: Bot, chat_id: int, result: SearchResult) -> bool | N
             log.warning("Invalid cached file_id for media_id=%s; retrying upload", result.media_id)
             return False
         log.warning("Cached send rejected for media_id=%s: %s", result.media_id, exc)
+        _note_failure(failure_reasons, "telegram_rejection")
         return None
     except Exception as e:
         log.warning("Cached send failed for media_id=%s: %s", result.media_id, e)
+        _note_failure(failure_reasons, _failure_reason(e))
         return None
 
 
-async def _send_upload(bot: Bot, chat_id: int, result: SearchResult) -> bool:
+async def _send_upload(
+    bot: Bot, chat_id: int, result: SearchResult,
+    *, failure_reasons: list[str] | None = None,
+) -> bool:
     path = Path(result.local_path)
     send_method = _pick_send_method(result)
     markup = _pack_markup(result)
@@ -129,6 +177,7 @@ async def _send_upload(bot: Bot, chat_id: int, result: SearchResult) -> bool:
         return True
     except Exception as e:
         log.error("Upload failed for media_id=%s path=%s: %s", result.media_id, path, e)
+        _note_failure(failure_reasons, _failure_reason(e))
         return False
 
 
@@ -181,6 +230,7 @@ async def send_results(
     delay_ms: int | None = None,
     *,
     exclude_recent: bool = True,
+    diagnostics: DeliveryDiagnostics | None = None,
 ) -> int:
     """
     Send all results with optional inter-message delay.
@@ -196,11 +246,24 @@ async def send_results(
     sent = 0
     for result in results:
         pack = result.set_short_name or ""
-        if result.media_id in recent_ids or result.media_id in seen_ids:
+        if result.media_id in recent_ids or (pack and pack in recent_packs):
+            if diagnostics is not None:
+                diagnostics.skipped_history += 1
             continue
-        if pack and (pack in recent_packs or pack in seen_packs):
+        if result.media_id in seen_ids or (pack and pack in seen_packs):
+            if diagnostics is not None:
+                diagnostics.skipped_duplicate += 1
             continue
-        ok = await send_result(bot, chat_id, result)
+        if diagnostics is None:
+            ok = await send_result(bot, chat_id, result)
+        else:
+            failures: list[str] = []
+            diagnostics.attempted += 1
+            ok = await send_result(
+                bot, chat_id, result, failure_reasons=failures,
+            )
+            if not ok:
+                diagnostics.record_failure(failures[-1] if failures else "unknown_failure")
         if ok:
             db.record_sent_media(chat_id, result.media_id)
             seen_ids.add(result.media_id)

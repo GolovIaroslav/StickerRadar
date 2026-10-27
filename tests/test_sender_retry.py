@@ -155,3 +155,79 @@ async def test_upload_honors_short_retry_after(monkeypatch, tmp_path):
     assert all(isinstance(x, FSInputFile) for x in attempts)
     assert slept == [2]
     assert saved == [(42, "animation-new", "gif-u", "animation")]
+
+
+
+@pytest.mark.asyncio
+async def test_delivery_diagnostics_disambiguate_history_only_skip(monkeypatch, tmp_path):
+    from app import sender
+
+    item = _media(tmp_path / "missing.webp")
+    monkeypatch.setattr(sender.db, "recent_sent_media", lambda *_args: {item.media_id})
+    monkeypatch.setattr(sender.db, "recent_sent_packs", lambda *_args: set())
+    report = sender.DeliveryDiagnostics()
+
+    class NoCallsBot:
+        async def send_sticker(self, *args, **kwargs):
+            raise AssertionError("Telegram should not be contacted on history skip")
+
+    sent = await sender.send_results(
+        NoCallsBot(), 77, [item], delay_ms=0, diagnostics=report,
+    )
+    assert sent == 0
+    assert report.attempted == 0
+    assert report.skipped_history == 1
+    assert report.failures == {}
+
+
+@pytest.mark.asyncio
+async def test_delivery_diagnostics_classify_missing_file_without_api(tmp_path):
+    from app import sender
+
+    item = _media(tmp_path / "gone.webp", cached=False)
+    report = sender.DeliveryDiagnostics()
+
+    class NoCallsBot:
+        async def send_sticker(self, *args, **kwargs):
+            raise AssertionError("No local media, no API call")
+
+    sent = await sender.send_results(
+        NoCallsBot(), 77, [item], delay_ms=0,
+        exclude_recent=False, diagnostics=report,
+    )
+    assert sent == 0
+    assert report.attempted == 1
+    assert report.failures == {"missing_file": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("network", [False, True])
+async def test_delivery_diagnostics_classify_api_vs_network(monkeypatch, tmp_path, network):
+    from app import sender
+
+    src = tmp_path / "media.webp"
+    src.write_bytes(b"sticker")
+    item = _media(src)
+    calls = []
+
+    class FailingBot:
+        async def send_sticker(self, chat_id, sticker, **kwargs):
+            calls.append(sticker)
+            method = SendSticker(chat_id=chat_id, sticker=sticker)
+            if network:
+                raise TelegramNetworkError(method, "timeout")
+            raise TelegramBadRequest(method, "chat not found")
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(sender.asyncio, "sleep", no_sleep)
+    report = sender.DeliveryDiagnostics()
+    sent = await sender.send_results(
+        FailingBot(), 77, [item], delay_ms=0,
+        exclude_recent=False, diagnostics=report,
+    )
+    assert sent == 0
+    assert report.attempted == 1
+    assert report.failures == {("network_error" if network else "telegram_rejection"): 1}
+    assert calls == ["old-id"] * (2 if network else 1)
