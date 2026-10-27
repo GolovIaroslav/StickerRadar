@@ -69,3 +69,28 @@ def test_frame_extractor_must_not_leak_paths(tmp_path):
     with pytest.raises(ValueError, match="outside study"):
         prepare(sample, assets, output, lambda _a, _b: [tmp_path / "wrong.png"])
     assert not output.exists()
+
+
+
+def test_real_public_reserved_vp9_repair_without_touching_source(tmp_path, monkeypatch):
+    """Integration: pinned public 33ms VP9 has invalid reserved color metadata."""
+    import hashlib
+    from pathlib import Path
+
+    from app import config
+    from app.inbound_media import extract_inbound_frames
+    from scripts.prepare_public_stickerqueries_frames import public_webm_frames
+
+    sample = (Path("/home/jar/Documents/projects/StickerRadar") /
+              "data/diagnostics/20261027-public-gallery-stress-v1/assets/"
+              "5825925405319631300.webm")
+    if not sample.is_file():
+        pytest.skip("Public benchmark media not available in this environment")
+    monkeypatch.setattr(config, "FRAME_COUNT", 3)
+    original = hashlib.sha256(sample.read_bytes()).hexdigest()
+    frame_dir = tmp_path / "frames"
+    paths, repaired = public_webm_frames(sample, frame_dir, extract_inbound_frames)
+    assert repaired and 1 <= len(paths) <= 3
+    assert all(f.is_file() and f.stat().st_size > 0 for f in paths)
+    assert hashlib.sha256(sample.read_bytes()).hexdigest() == original
+    assert not list(tmp_path.glob("*.fixed.webm"))

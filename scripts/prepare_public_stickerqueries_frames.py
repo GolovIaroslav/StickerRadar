@@ -10,10 +10,45 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
 from scripts.download_public_stickerqueries_subset import verify_sample
+
+
+def public_webm_frames(source: Path, destination: Path, extract_fn):
+    """Retry invalid VP9 reserved color metadata only on a private study copy."""
+    try:
+        return extract_fn(source, destination), False
+    except RuntimeError:
+        if source.suffix.lower() != ".webm":
+            raise
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=codec_name,color_space", "-of", "json", str(source)],
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        streams = json.loads(probe.stdout)["streams"]
+        if not any(stream.get("codec_name") == "vp9" and
+                   stream.get("color_space") == "reserved" for stream in streams):
+            raise
+        fixed = destination.parent / f".{source.stem}.fixed.webm"
+        try:
+            result = subprocess.run(
+                ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(source),
+                 "-map", "0:v:0", "-c:v", "copy", "-bsf:v",
+                 "vp9_metadata=color_space=bt709", str(fixed)],
+                capture_output=True, timeout=30, check=False,
+            )
+            if result.returncode or not fixed.is_file() or not fixed.stat().st_size:
+                raise RuntimeError("VP9 metadata-only copy failed")
+            paths = extract_fn(fixed, destination)
+            if not paths:
+                raise RuntimeError("Repaired VP9 has no decodable frames")
+            return paths, True
+        finally:
+            fixed.unlink(missing_ok=True)
 
 
 def prepare(sample_path: Path, assets: Path, output: Path, extract_fn) -> dict:
@@ -42,7 +77,10 @@ def prepare(sample_path: Path, assets: Path, output: Path, extract_fn) -> dict:
             if not src.is_file() or hashlib.sha256(src.read_bytes()).hexdigest() != known[name]["sha256"]:
                 raise ValueError(f"Public binary changed: {name}")
             frame_dir = stage / src.stem
-            paths = extract_fn(src, frame_dir)
+            if sample["study"] == "public-stickerqueries-unseen-gallery-growth-v1":
+                paths, repaired = public_webm_frames(src, frame_dir, extract_fn)
+            else:
+                paths, repaired = extract_fn(src, frame_dir), False
             if not 1 <= len(paths) <= 3:
                 raise ValueError(f"Expected at most three sampled frames: {name}")
             for path in paths:
@@ -50,6 +88,7 @@ def prepare(sample_path: Path, assets: Path, output: Path, extract_fn) -> dict:
                     raise ValueError("Frame extractor returned a file outside study")
             rows.append({
                 "sticker_id": name,
+                "vp9_reserved_color_repaired": repaired,
                 "frames": [{
                     "path": f"{src.stem}/{path.name}",
                     "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
