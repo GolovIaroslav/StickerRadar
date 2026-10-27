@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 
 def _meta(mid: int, pack: str) -> dict[str, object]:
@@ -106,9 +107,22 @@ def test_reply_dialogue_signal_rewards_answer_not_repeated_or_unrelated_text():
     assert _dialogue_context_bonus("мне плохо", "девушка плохо закрыла дверь") == 0
     assert _dialogue_context_bonus("мне плохо", "ты плохошутишь одумайся") == 0
     assert _dialogue_context_bonus("WHY ARE YOU WHITE", "I am white") == 0
+    assert _dialogue_context_bonus(
+        "MHe ПЛОХО 2", "те плохо ебнись об стенку и станет хорошо"
+    ) > 0.10
+    assert _dialogue_context_bonus(
+        "mhe english only", "you said english only"
+    ) == 0
+    assert _dialogue_context_bonus(
+        "bot плохо", "вот плохо тебе"
+    ) == 0
+    assert _dialogue_context_bonus(
+        "bac плохо", "вас плохо тебе"
+    ) == 0
 
 
-def test_reply_context_reorders_direct_answer_ahead_of_generic_reaction(monkeypatch):
+@pytest.mark.parametrize("incoming", ["мне плохо", "MHe ПЛОХО 2"])
+def test_reply_context_reorders_direct_answer_ahead_of_generic_reaction(monkeypatch, incoming):
     from app import replies, search
 
     meta = {
@@ -136,6 +150,6 @@ def test_reply_context_reorders_direct_answer_ahead_of_generic_reaction(monkeypa
     monkeypatch.setattr(replies, "_load", lambda _: cache)
     hits = replies.rank_reply_candidates(
         image_vectors=[np.array([1.0, 0.0], dtype=np.float32)],
-        ocr_text="мне плохо", top_k=3,
+        ocr_text=incoming, top_k=3,
     )
     assert [h.media_id for h in hits][:2] == [2, 1]

@@ -18,6 +18,7 @@ from app.search import (
     _load,
     _ocr_caption,
     _ocr_normalized_line,
+    _ocr_token_key,
     _ocr_tokens,
 )
 
@@ -43,13 +44,26 @@ def _dialogue_context_bonus(source: str, reply: str) -> float:
     if not source or not reply:
         return 0.0
     source_words = set(_ocr_normalized_line(source).split())
-    if not source_words.intersection(_FIRST_PERSON):
-        return 0.0
-    topics = set(_ocr_tokens(source))
+    first_person = bool(source_words.intersection(_FIRST_PERSON))
+    if not first_person:
+        # Only interpret mixed OCR/transliterated pronouns in a Cyrillic
+        # context. Do not rewrite unrelated Latin words such as bot/bac.
+        if not any("\u0400" <= char <= "\u052f" for char in source):
+            return 0.0
+        first_person = any(
+            word.isascii() and ("h" in word or "n" in word)
+            and _ocr_token_key(word).replace("h", "н").replace("n", "н")
+            in _FIRST_PERSON
+            for word in source_words
+        )
+        if not first_person:
+            return 0.0
+    topics = {token for token in _ocr_tokens(source) if len(token) >= 4}
     if not topics:
         return 0.0
     reply_words = _ocr_normalized_line(reply).split()
-    if len(reply_words) < len(source_words) + 2:
+    source_word_count = sum(word.isalpha() for word in source_words)
+    if len(reply_words) < source_word_count + 2:
         return 0.0
     if not set(reply_words[:4]).intersection(_SECOND_PERSON):
         return 0.0
