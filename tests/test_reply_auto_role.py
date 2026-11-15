@@ -151,3 +151,50 @@ def test_ambiguous_severe_topics_precede_profane_exclamation():
     result = infer_sticker_role("котенок умер, пиздец")
     assert result.role == "unknown"
     assert result.reason == "ambiguous_serious_topic"
+
+
+def test_metres_and_fear_are_not_sexual_keywords():
+    from scripts.reply_auto_role import infer_sticker_role
+
+    for source in (
+        "я в 20 метрах от твоего дома",
+        "это какой-то страх и ужас",
+        "нет, я не боюсь страха",
+    ):
+        assert infer_sticker_role(source).role != "adult_absurd"
+
+
+def test_actual_sexual_verbs_still_trigger_adult_banter():
+    from scripts.reply_auto_role import infer_sticker_role
+
+    for source in (
+        "я бы трахнул",
+        "потрахай меня",
+        "не трахать не трахать",
+        "нетрахать нетрахать",
+    ):
+        assert infer_sticker_role(source).role == "adult_absurd"
+
+
+def test_prefixed_explicit_verbs_are_not_lost_by_word_boundaries():
+    from scripts.reply_auto_role import infer_sticker_role
+
+    for source in (
+        "просит оттрахайте меня",
+        "написали вытрахать меня",
+        "он весь вздрочен",
+        "я додрочился сегодня",
+        "тут запахсекса в комнате",
+    ):
+        assert infer_sticker_role(source).role == "adult_absurd"
+
+
+def test_mention_of_identity_is_not_explicit_sexual_act():
+    from scripts.reply_auto_role import infer_sticker_role
+
+    for source in (
+        "я пансексуального гендерквира видел",
+        "сегодня привет гомосексуалисты",
+        "где страх там новые возможности",
+    ):
+        assert infer_sticker_role(source).role != "adult_absurd"

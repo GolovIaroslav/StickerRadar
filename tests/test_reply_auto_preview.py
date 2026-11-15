@@ -257,3 +257,30 @@ def test_adult_preference_cannot_override_serious_topic_abstention():
     )
     assert result.reason == "ambiguous_serious_topic"
     assert result.media_ids == ()
+
+
+def test_adult_source_requires_topic_specific_reply_context():
+    explicit = item(1, "взрослые шутят про нижнее бельё")
+    explicit["humor_mechanisms"] = ["sexual-innuendo"]
+    explicit["text"] = "сильным женщинам трусы не нужны"
+    generic_surreal = item(2, "друг рассказывает абсурдную шутку")
+    generic_blush = item(3, "показать милое смущение после комплимента")
+    generic_irony = item(4, "иронично отреагировать на разговор")
+
+    result = suggest_draft_reactions(
+        "трахать трахать",
+        [generic_blush, generic_surreal, generic_irony, explicit],
+        score, allow_adult_banter=True,
+    )
+    assert result.role == "adult_absurd"
+    assert result.media_ids == (1,)
+
+
+def test_adult_opt_in_does_not_expand_to_generic_awkwardness():
+    adult = item(1, "взрослые друзья шутят о пошлой теме")
+    adult["humor_mechanisms"] = ["sexual-innuendo"]
+    generic = item(2, "смущённо отреагировать на нелепый комплимент")
+    result = suggest_draft_reactions(
+        "порно и секс", [generic, adult], score, allow_adult_banter=True,
+    )
+    assert result.media_ids == (1,)

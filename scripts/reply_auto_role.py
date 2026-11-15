@@ -129,9 +129,9 @@ def infer_sticker_role(ocr_text: str) -> StickerRole:
         key = "label"
     elif re.search(r"иди нахуй|пошел нахуй|гнида|долбоеб|еблан|тупой", text):
         key = "insult"
-    elif re.search(r"\bпизд(?:а|у|ы|е|ой|ою)\b|дроч|трах|секс|порно|эрот", text):
+    elif re.search(r"\bпизд(?:а|у|ы|е|ой|ою)\b|\b(?:вз|до|по)?дроч|\b(?:не|по|от|вы|за)?трах|\b(?:запах)?секс|\bпорно|\bэрот", text):
         # A literal anatomical word can indicate adult banter, but "пиздец"
-        # (exasperation) and "пиздеть" (lying/talking) are not sexual acts.
+        # (exasperation), "пиздеть" (lying), "метрах" and "страх" are not sexual acts.
         key = "adult_absurd"
     elif re.search(r"люблю|обожаю|love you|милый|красивая", text):
         key = "affection"
