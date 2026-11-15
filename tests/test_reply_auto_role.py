@@ -110,3 +110,44 @@ def test_unclassified_short_cyrillic_word_blocks_emoji_substitution():
     for text in ("Нет", "НЕНАВИЖУ", "ЛАДНО"):
         assert has_readable_unclassified_ocr(text)
     assert not has_readable_unclassified_ocr("smilf wmiiy smiiy smile")
+
+
+def test_profane_exclamation_is_not_mistaken_for_sexual_banter():
+    from scripts.reply_auto_role import infer_sticker_role
+
+    for source in (
+        "Ну это пиздец, типа ваще",
+        "пиздец ты пизд5ц ты няшка",
+        "Мне пиздец",
+    ):
+        decision = infer_sticker_role(source)
+        assert decision.role != "adult_absurd"
+        assert decision.counter_queries == () or decision.role == "exasperation"
+
+
+def test_sexually_explicit_ocr_still_classified_as_adult_banter():
+    from scripts.reply_auto_role import infer_sticker_role
+
+    for source in (
+        "лиса с пиздой",
+        "я бы трахнул",
+        "взрослые про секс и порно",
+        "дрочу и дрочу",
+        "чай обжёг мне язык, пизда бы так не поступила",
+    ):
+        assert infer_sticker_role(source).role == "adult_absurd"
+
+
+def test_swearing_about_lying_does_not_imply_explicit_sex():
+    from scripts.reply_auto_role import infer_sticker_role
+
+    assert infer_sticker_role("я обожаю пиздеть").role != "adult_absurd"
+    assert infer_sticker_role("он просто пиздел").role != "adult_absurd"
+
+
+def test_ambiguous_severe_topics_precede_profane_exclamation():
+    from scripts.reply_auto_role import infer_sticker_role
+
+    result = infer_sticker_role("котенок умер, пиздец")
+    assert result.role == "unknown"
+    assert result.reason == "ambiguous_serious_topic"
