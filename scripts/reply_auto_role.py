@@ -1,0 +1,114 @@
+"""Conservative conversational-act heuristics for *offline* sticker OCR previews.
+
+This reads words INSIDE an incoming meme, not the chat participant's intent.
+It is not evidence of safety, consent, recipient age, or real-world distress,
+and must not be wired into the production bot without independent validation.
+"""
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class StickerRole:
+    role: str
+    counter_queries: tuple[str, ...]
+    reason: str = "lexical_cue_not_verified_context"
+
+
+_UNKNOWN = StickerRole("unknown", (), "insufficient_text")
+
+_ROLES: dict[str, tuple[str, ...]] = {
+    "goodnight": (
+        "в ответ пожелать спокойной ночи",
+        "пожелать другу сладких снов",
+    ),
+    "greeting": (
+        "ответить на приветствие друга",
+        "весело поздороваться в чате",
+    ),
+    "thanks": (
+        "в шутку поблагодарить или ответить на благодарность",
+        "милое дружеское одобрение",
+    ),
+    "question": (
+        "ответить на нелепый вопрос с юмором",
+        "выразить недоумение смешной реакцией",
+    ),
+    "insult": (
+        "в шутку возразить грубому подколу друга",
+        "саркастично ответить на безобидное оскорбление",
+    ),
+    "label": (
+        "друг в шутку навешивает на тебя нелепый ярлык",
+        "самоиронично согласиться с нелепой характеристикой",
+    ),
+    "interjection": (
+        "хочется преувеличенно согласиться с шуткой",
+        "весело поддержать смешное восклицание",
+    ),
+    "adult_absurd": (
+        "взрослые обмениваются абсурдными пошлыми шутками",
+        "ответить на непристойный мем иронией",
+    ),
+    "affection": (
+        "ответить на комплимент с улыбкой",
+        "дружеская нежность в ответ на признание",
+    ),
+    "boast": (
+        "подколоть друга за хвастовство в игре",
+        "в шутку преувеличенно похвалить успех",
+    ),
+    "sad": (
+        "пожалеть друга после неудачи в игре",
+        "мягко поддержать или подбодрить",
+    ),
+}
+
+
+def infer_sticker_role(ocr_text: str) -> StickerRole:
+    text = " ".join(
+        unicodedata.normalize("NFKC", ocr_text).casefold()
+        .replace("ё", "е").split()
+    )
+    if not text:
+        return _UNKNOWN
+    # A standalone sticker quote is not reliable evidence that serious harm
+    # is a joke. Never automatically invent a comedy-ready situation here.
+    if re.search(r"умер|умира|самоуб|суицид|уби(й|л)|насил|похорон|труп", text):
+        return StickerRole("unknown", (), "ambiguous_serious_topic")
+    words = re.findall(r"[^\W_]+", text)
+    if len(words) < 2:
+        return _UNKNOWN
+    if len(set(words)) <= 2 and len(words) >= 3 and all(len(w) <= 3 for w in words):
+        if len(set(words)) == 1 and words[0] in {"op", "оп", "ура", "вау"}:
+            return StickerRole("interjection", _ROLES["interjection"])
+        return _UNKNOWN
+    if re.search(r"спокойной ноч|доброй ноч|сладких снов|баиньки|спати", text):
+        key = "goodnight"
+    elif re.search(r"\bпривет\b|\bhello\b|\bздравствуй|доброе утро", text):
+        key = "greeting"
+    elif re.search(r"спасибо|благодарю|спс\b|thank you", text):
+        key = "thanks"
+    elif (
+        ("ваш" in text or "тво" in text or "ты " in text)
+        and re.search(r"становят|называют|считают|фембо|ярлык", text)
+    ):
+        key = "label"
+    elif re.search(r"иди нахуй|пошел нахуй|гнида|долбоеб|еблан|тупой", text):
+        key = "insult"
+    elif re.search(r"пизд|дроч|трах|секс|порно|эрот", text):
+        key = "adult_absurd"
+    elif re.search(r"люблю|обожаю|love you|милый|красивая", text):
+        key = "affection"
+    elif re.search(r"победил|я лучший|я крутой|самый лучший|выиграл", text):
+        key = "boast"
+    elif re.search(r"грустно|плачу|расстроен|проиграл|мне плохо", text):
+        key = "sad"
+    elif "?" in text:
+        key = "question"
+    else:
+        return _UNKNOWN
+    return StickerRole(key, _ROLES[key])
