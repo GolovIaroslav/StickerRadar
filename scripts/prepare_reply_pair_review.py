@@ -74,8 +74,9 @@ def _media_frames(path: Path, temp: Path, cache: dict[Path, list[Image.Image]]) 
         images: list[Image.Image] = []
         suffix = path.suffix.lower()
         if suffix in (".webm", ".mp4"):
-            out = temp / f"video-{len(cache):03d}"
-            out.mkdir()
+            # A previous video may fail before entering cache. Use a fresh
+            # directory, or subsequent files collide with its temp filename.
+            out = Path(tempfile.mkdtemp(prefix="video-", dir=temp))
             probe = subprocess.run(
                 ["ffprobe", "-v", "error", "-count_frames", "-select_streams",
                  "v:0", "-show_entries", "stream=nb_read_frames", "-of",
@@ -96,6 +97,29 @@ def _media_frames(path: Path, temp: Path, cache: dict[Path, list[Image.Image]]) 
             ]
             processed = subprocess.run(command, capture_output=True, timeout=45, check=False)
             filenames = sorted(out.glob("frame-*.png"))
+            if (
+                (processed.returncode or not filenames)
+                and suffix == ".webm"
+                and b"invalid color space" in (processed.stderr or b"").lower()
+            ):
+                # Some VP9 sticker bitstreams contain reserved color metadata.
+                # Repair metadata in a temporary stream copy; never touch
+                # the original media or re-encode frames.
+                repaired = out / "vp9-color-metadata.webm"
+                repair = subprocess.run(
+                    ["ffmpeg", "-nostdin", "-y", "-v", "error",
+                     "-i", str(path), "-map", "0:v:0",
+                     "-c:v", "copy", "-bsf:v",
+                     "vp9_metadata=color_space=bt709", str(repaired)],
+                    capture_output=True, timeout=45, check=False,
+                )
+                if repair.returncode == 0 and repaired.is_file():
+                    retry = command.copy()
+                    retry[retry.index("-i") + 1] = str(repaired)
+                    processed = subprocess.run(
+                        retry, capture_output=True, timeout=45, check=False,
+                    )
+                    filenames = sorted(out.glob("frame-*.png"))
             if processed.returncode or not filenames:
                 raise ValueError(f"Cannot decode video preview: {path.name}")
             for frame in filenames:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from pathlib import Path
 
 from PIL import Image
 
@@ -211,3 +212,70 @@ def test_single_frame_webm_is_not_treated_as_motion(tmp_path):
     assert not _pair_preview(frames, frames, poster, animation)
     assert poster.is_file()
     assert not animation.exists()
+
+
+def test_failed_video_decode_does_not_poison_next_preview(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+
+    from scripts import prepare_reply_pair_review as review
+
+    bad = tmp_path / "bad.webm"
+    good = tmp_path / "good.webm"
+    bad.write_bytes(b"bad video")
+    good.write_bytes(b"good video")
+
+    def fake_run(command, **_kwargs):
+        if command[0] == "ffprobe":
+            return SimpleNamespace(stdout="3", returncode=0)
+        assert command[0] == "ffmpeg"
+        if str(bad) in command:
+            return SimpleNamespace(returncode=1, stderr=b"broken video")
+        output_dir = tmp_path / "unused"
+        for field in command:
+            if "frame-%03d.png" in field:
+                output_dir = Path(field).parent
+                break
+        Image.new("RGB", (24, 24), "white").save(output_dir / "frame-000.png")
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(review.subprocess, "run", fake_run)
+    with pytest.raises(ValueError, match="Cannot decode video preview"):
+        review._media_frames(bad, tmp_path, {})
+    assert len(review._media_frames(good, tmp_path, {})) == 1
+
+
+def test_video_color_metadata_repair_uses_ephemeral_copy(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from scripts import prepare_reply_pair_review as review
+
+    src = tmp_path / "vp9-reserved.webm"
+    src.write_bytes(b"original bytes must remain unchanged")
+    original_hash = hashlib.sha256(src.read_bytes()).digest()
+    seen_repair = []
+
+    def fake_run(command, **_kwargs):
+        if command[0] == "ffprobe":
+            return SimpleNamespace(stdout="3", returncode=0)
+        assert command[0] == "ffmpeg"
+        if "-bsf:v" in command:
+            assert str(src) in command
+            repaired = Path(command[-1])
+            assert repaired != src
+            repaired.write_bytes(b"repaired temporary copy")
+            seen_repair.append(repaired)
+            return SimpleNamespace(returncode=0, stderr=b"")
+        if str(src) in command:
+            return SimpleNamespace(returncode=1, stderr=b"Invalid color space")
+        assert any(str(f) in command for f in seen_repair)
+        result_image = Path(command[-1]).parent / "frame-000.png"
+        Image.new("RGB", (24, 24), "orange").save(result_image)
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(review.subprocess, "run", fake_run)
+    frames = review._media_frames(src, tmp_path, {})
+    assert len(frames) == 1
+    assert len(seen_repair) == 1
+    assert hashlib.sha256(src.read_bytes()).digest() == original_hash
