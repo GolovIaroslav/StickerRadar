@@ -12,6 +12,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from scripts.reply_auto_role import (
+    StickerRole,
     has_readable_unclassified_ocr,
     infer_emoji_role,
     infer_sticker_role,
@@ -77,18 +78,38 @@ def suggest_draft_reactions(
     limit: int = 3,
     source_emoji: str = "",
     allow_adult_banter: bool = False,
+    visual_role: StickerRole | None = None,
+    visual_risk_topics: frozenset[str] | None = None,
 ) -> DraftPreview:
     """Return only provisional candidate IDs from a *sticker*, never an answer.
 
-    Zero or ambiguous OCR means no suggested matches. This function has no
-    production eligibility bypass; callers must not send candidates to users.
+    Unreliable OCR and emoji alone do not establish conversation context.
+    A separately supplied visual role is still an unapproved assistant draft,
+    and unresolved visual risks always veto. This cannot authorize sending.
     """
     if limit < 1:
         raise ValueError("limit must be positive")
     inferred = infer_sticker_role(source_ocr)
-    if not inferred.counter_queries and inferred.reason != "ambiguous_serious_topic" and source_emoji:
-        # Unknown intent in a readable sentence is NOT permission to replace
-        # that sentence with a creator-assigned emoji.
+    if visual_risk_topics:
+        return DraftPreview("unknown", (), (), "unresolved_visual_risks")
+    if visual_role is not None:
+        # A provisional visual interpretation is not human approval. Require
+        # an explicit risk assessment, and abstain on visual/text conflict.
+        if visual_risk_topics is None:
+            return DraftPreview("unknown", (), (), "unassessed_visual_risks")
+        if inferred.reason == "ambiguous_serious_topic":
+            return DraftPreview("unknown", (), (), inferred.reason)
+        if visual_role.role == "unknown" or not visual_role.counter_queries:
+            return DraftPreview("unknown", (), (), "unresolved_visual_meaning")
+        if inferred.counter_queries and inferred.role != visual_role.role:
+            return DraftPreview("unknown", (), (), "text_visual_role_conflict")
+        if not inferred.counter_queries and has_readable_unclassified_ocr(source_ocr):
+            return DraftPreview("unknown", (), (), "readable_ocr_unclassified")
+        if not inferred.counter_queries:
+            inferred = visual_role
+    elif not inferred.counter_queries and inferred.reason != "ambiguous_serious_topic" and source_emoji:
+        # Without a visual observation, emoji remains an unverified hint,
+        # allowed only for unreadable text in this offline experiment.
         if has_readable_unclassified_ocr(source_ocr):
             return DraftPreview("unknown", (), (), "readable_ocr_unclassified")
         inferred = infer_emoji_role(source_emoji)

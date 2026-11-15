@@ -284,3 +284,81 @@ def test_adult_opt_in_does_not_expand_to_generic_awkwardness():
         "порно и секс", [generic, adult], score, allow_adult_banter=True,
     )
     assert result.media_ids == (1,)
+
+
+def test_observed_visual_act_overrides_unreliable_emoji_only():
+    from scripts.reply_auto_role import StickerRole
+
+    greeting = item(1, "ответить на приветствие друга")
+    bedtime = item(2, "пожелать другу спокойной ночи")
+    visually_read = StickerRole(
+        "greeting", ("ответить на приветствие друга",), "assistant_visual_draft",
+    )
+    result = suggest_draft_reactions(
+        "", [bedtime, greeting], score, source_emoji="😴",
+        visual_role=visually_read, visual_risk_topics=frozenset(),
+    )
+    assert result.role == "greeting"
+    assert result.media_ids == (1,)
+
+
+def test_observed_image_risk_vetoes_even_known_ocr():
+    from scripts.reply_auto_role import StickerRole
+
+    bedtime = item(1, "пожелать другу спокойной ночи")
+    visual = StickerRole("goodnight", ("пожелать спокойной ночи",))
+    result = suggest_draft_reactions(
+        "спокойной ночи", [bedtime], score,
+        visual_role=visual,
+        visual_risk_topics=frozenset({"possible_real_world_distress"}),
+    )
+    assert result.media_ids == ()
+    assert result.reason == "unresolved_visual_risks"
+
+
+def test_unassessed_visual_risk_does_not_default_to_safe():
+    from scripts.reply_auto_role import StickerRole
+
+    visually_read = StickerRole("greeting", ("ответить на приветствие",))
+    result = suggest_draft_reactions(
+        "", [item(1, "ответить на приветствие друга")], score,
+        source_emoji="👋", visual_role=visually_read,
+    )
+    assert result.media_ids == ()
+    assert result.reason == "unassessed_visual_risks"
+
+
+def test_uncertain_visual_observation_disables_emoji_guess():
+    from scripts.reply_auto_role import StickerRole
+
+    result = suggest_draft_reactions(
+        "", [item(1, "пожелать другу спокойной ночи")], score,
+        source_emoji="😴", visual_role=StickerRole("unknown", ()),
+        visual_risk_topics=frozenset(),
+    )
+    assert result.media_ids == ()
+    assert result.reason == "unresolved_visual_meaning"
+
+
+def test_text_visual_role_conflict_abstains():
+    from scripts.reply_auto_role import StickerRole
+
+    result = suggest_draft_reactions(
+        "привет дружище", [item(1, "ответить на приветствие друга")], score,
+        visual_role=StickerRole("goodnight", ("пожелать спокойной ночи",)),
+        visual_risk_topics=frozenset(),
+    )
+    assert result.media_ids == ()
+    assert result.reason == "text_visual_role_conflict"
+
+
+def test_visual_role_without_ocr_needs_specific_counter_queries():
+    from scripts.reply_auto_role import StickerRole
+
+    result = suggest_draft_reactions(
+        "", [item(1, "ответить на приветствие друга")], score,
+        visual_role=StickerRole("greeting", ()),
+        visual_risk_topics=frozenset(),
+    )
+    assert result.media_ids == ()
+    assert result.reason == "unresolved_visual_meaning"
