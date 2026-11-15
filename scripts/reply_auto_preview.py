@@ -11,7 +11,11 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from scripts.reply_auto_role import infer_emoji_role, infer_sticker_role
+from scripts.reply_auto_role import (
+    has_readable_unclassified_ocr,
+    infer_emoji_role,
+    infer_sticker_role,
+)
 from scripts.reply_catalog_experiment import Situation, _eligible
 from scripts.reply_ocr_similarity import make_ocr_similarity_scorer
 
@@ -41,8 +45,10 @@ def suggest_draft_reactions(
         raise ValueError("limit must be positive")
     inferred = infer_sticker_role(source_ocr)
     if not inferred.counter_queries and inferred.reason != "ambiguous_serious_topic" and source_emoji:
-        # Emoji is just a weak, creator-supplied signal, not evidence of real
-        # conversational context. Never override meaningful OCR or risk vetoes.
+        # Unknown intent in a readable sentence is NOT permission to replace
+        # that sentence with a creator-assigned emoji.
+        if has_readable_unclassified_ocr(source_ocr):
+            return DraftPreview("unknown", (), (), "readable_ocr_unclassified")
         inferred = infer_emoji_role(source_emoji)
     if not inferred.counter_queries:
         return DraftPreview(inferred.role, (), (), inferred.reason)

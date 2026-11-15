@@ -115,7 +115,7 @@ def test_emoji_only_context_does_not_enable_sexual_or_dark_replies():
     dark["humor_mechanisms"] = ["gallows-humor"]
 
     result = suggest_draft_reactions(
-        "ты кажется уронил", [sexual, dark, safe], score,
+        "smilf wmiiy smiiy smile", [sexual, dark, safe], score,
         source_emoji="🤡", limit=3,
     )
     assert result.role == "self_mockery"
@@ -130,3 +130,37 @@ def test_textual_source_does_not_auto_enable_explicit_memes():
         "лиса с пиздой", [sexual], score, source_emoji="🦊"
     )
     assert result.media_ids == ()
+
+
+def test_readable_unclassified_russian_ocr_blocks_emoji_guess():
+    entries = [
+        item(1, "ответить на дружелюбную улыбку милой реакцией"),
+        item(2, "подколоть нелепую ошибку"),
+    ]
+    for words, emoji in (
+        ("алло да я на месте", "😊"),
+        ("ты кажется уронил", "🤡"),
+        ("выебал кабан bac", "✅"),
+        ("0 быть п добру v 0", "❤️"),
+    ):
+        result = suggest_draft_reactions(words, entries, score, source_emoji=emoji)
+        assert result.media_ids == ()
+        assert result.reason == "readable_ocr_unclassified"
+
+
+def test_unclassified_english_phrase_does_not_inherit_emoji_meaning():
+    entries = [item(1, "весело порадоваться вместе с другом")]
+    result = suggest_draft_reactions(
+        "my friend is not here", entries, score, source_emoji="😊"
+    )
+    assert result.media_ids == ()
+    assert result.reason == "readable_ocr_unclassified"
+
+
+def test_likely_garbled_ocr_still_allows_emoji_hint():
+    entries = [item(1, "ответить на дружелюбную улыбку милой реакцией")]
+    result = suggest_draft_reactions(
+        "smilf wmiiy smiiy smile", entries, score, source_emoji="😊"
+    )
+    assert result.role == "friendly"
+    assert result.media_ids == (1,)

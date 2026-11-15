@@ -20,6 +20,26 @@ class StickerRole:
 
 _UNKNOWN = StickerRole("unknown", (), "insufficient_text")
 
+# Common English function words distinguish natural phrases from OCR junk.
+_ENGLISH_FUNCTION_WORDS = frozenset({
+    "a", "am", "are", "can", "do", "does", "for", "from",
+    "has", "have", "here", "i", "is", "it", "me", "my", "not",
+    "our", "the", "this", "to", "we", "what", "with", "you", "your",
+})
+
+
+def has_readable_unclassified_ocr(ocr_text: str) -> bool:
+    """Refuse an emoji-only guess when legible speech has unknown intent.
+
+    This is a conservative text-quality guard, not language understanding.
+    """
+    normalized = unicodedata.normalize("NFKC", ocr_text).casefold().replace("ё", "е")
+    cyrillic = re.findall(r"[а-я]{3,}", normalized)
+    if len(cyrillic) >= 2:
+        return True
+    latin = re.findall(r"[a-z]+", normalized)
+    return sum(word in _ENGLISH_FUNCTION_WORDS for word in latin) >= 2
+
 _ROLES: dict[str, tuple[str, ...]] = {
     "goodnight": (
         "в ответ пожелать спокойной ночи",
