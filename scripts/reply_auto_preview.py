@@ -19,6 +19,44 @@ from scripts.reply_auto_role import (
 from scripts.reply_catalog_experiment import Situation, _eligible
 from scripts.reply_ocr_similarity import make_ocr_similarity_scorer
 
+# The original IDF scorer rewards generic phrasing ("друг", "весело",
+# "смешно"). Require evidence that the proposed use_when is about the
+# predicted conversational act, not merely sharing those generic words.
+# These are deliberately narrow lexical anchors, not learned role labels.
+_ROLE_USE_WHEN_PREFIXES: dict[str, tuple[str, ...]] = {
+    "goodnight": ("ноч", "спат", "сон", "засып", "засн", "усн"),
+    "greeting": ("привет", "поздоров", "здравств", "встреч"),
+    "thanks": ("благодар", "спасибо", "признател"),
+    "question": ("вопрос", "спраш", "недоум", "непонят", "удив", "растер"),
+    "insult": ("подкол", "оскорб", "груб", "возраж", "провок", "хамств", "издев", "дразн"),
+    "label": ("ярлык", "самоирон", "фембо", "характерист", "обвин", "обзыв"),
+    "interjection": ("восклиц", "соглас", "удив", "восторг", "громк", "шок"),
+    "adult_absurd": ("абсурд", "взросл", "непристойн", "смущ", "ирон"),
+    "affection": ("обним", "сердц", "любов", "влюбл", "комплимент", "нежн", "признан", "ласк"),
+    "boast": ("хваст", "подкол", "понтов", "побед", "самоувер", "самодов"),
+    "sad": ("груст", "подбодр", "сочув", "пожал", "расстро", "проигр", "неудач"),
+    "agreement": ("соглас", "одобр", "поддакив", "лайк", "верн"),
+    "friendly": ("улыб", "застенч", "смущ", "радост", "дружелюб", "хихик"),
+    "laughter": ("хохот", "смех", "смеш", "хихик", "угар"),
+    "self_mockery": ("ошиб", "самоирон", "клоун", "глуп", "подкол", "кринж", "провал"),
+    "embarrassment": ("смущ", "нелов", "застен", "стесня", "красне"),
+    "celebration": ("побед", "праздн", "поздрав", "аплод", "успех", "восторг"),
+}
+
+
+def _matches_reply_role(role: str, entry: dict) -> bool:
+    situations = entry.get("use_when")
+    prefixes = _ROLE_USE_WHEN_PREFIXES.get(role)
+    if not prefixes or not isinstance(situations, list) or not all(
+        isinstance(x, str) for x in situations
+    ):
+        return False
+    tokens = re.findall(r"[а-я]+", " ".join(situations).casefold().replace("ё", "е"))
+    # Match "сладких снов" but NOT "снова хочется есть".
+    return any(token.startswith(prefix) for token in tokens for prefix in prefixes) or (
+        role == "goodnight" and "снов" in tokens
+    )
+
 
 @dataclass(frozen=True)
 class DraftPreview:
@@ -35,6 +73,7 @@ def suggest_draft_reactions(
     *,
     limit: int = 3,
     source_emoji: str = "",
+    allow_adult_banter: bool = False,
 ) -> DraftPreview:
     """Return only provisional candidate IDs from a *sticker*, never an answer.
 
@@ -56,13 +95,25 @@ def suggest_draft_reactions(
     # OCR and emoji do NOT prove consent or real-world context. In draft
     # previews, categorically exclude adult/dark candidates by default,
     # alongside avoid_when and quarantine gates from the shared filter.
-    source = Situation(scenario=source_ocr)
-    candidates = [
+    # An owner's opt-in permits adult suggestions only for an explicitly
+    # adult source role, never for innocent emoji-only conversations.
+    # This is still a private offline preview, not automatic delivery.
+    source = Situation(
+        scenario=source_ocr,
+        adult_opt_in=allow_adult_banter is True and inferred.role == "adult_absurd",
+    )
+    eligible = [
         entry for entry in entries
         if _eligible(entry, source, allow_drafts=True)
     ]
-    if not candidates:
+    if not eligible:
         return DraftPreview(inferred.role, (), (), "no_unblocked_drafts")
+    candidates = [
+        entry for entry in eligible
+        if _matches_reply_role(inferred.role, entry)
+    ]
+    if not candidates:
+        return DraftPreview(inferred.role, (), (), "no_relevant_draft")
     char_scorer = make_ocr_similarity_scorer(candidates)
     scores = {int(e["media_id"]): 0.0 for e in candidates}
     for query in inferred.counter_queries:

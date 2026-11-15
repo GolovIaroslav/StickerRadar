@@ -35,7 +35,9 @@ def has_readable_unclassified_ocr(ocr_text: str) -> bool:
     """
     normalized = unicodedata.normalize("NFKC", ocr_text).casefold().replace("ё", "е")
     cyrillic = re.findall(r"[а-я]{3,}", normalized)
-    if len(cyrillic) >= 2:
+    if cyrillic:
+        # Even a short, legible one-word reply ("нет", "ладно") cannot
+        # safely be replaced with an arbitrary pack author's emoji.
         return True
     latin = re.findall(r"[a-z]+", normalized)
     return sum(word in _ENGLISH_FUNCTION_WORDS for word in latin) >= 2
@@ -101,7 +103,15 @@ def infer_sticker_role(ocr_text: str) -> StickerRole:
         return StickerRole("unknown", (), "ambiguous_serious_topic")
     words = re.findall(r"[^\W_]+", text)
     if len(words) < 2:
-        return _UNKNOWN
+        single = re.sub(r"[^а-яa-z]", "", text)
+        role = {
+            "привет": "greeting",
+            "спасибо": "thanks",
+            "благодарю": "thanks",
+            "спать": "goodnight",
+            "спати": "goodnight",
+        }.get(single)
+        return StickerRole(role, _ROLES[role]) if role else _UNKNOWN
     if len(set(words)) <= 2 and len(words) >= 3 and all(len(w) <= 3 for w in words):
         if len(set(words)) == 1 and words[0] in {"op", "оп", "ура", "вау"}:
             return StickerRole("interjection", _ROLES["interjection"])

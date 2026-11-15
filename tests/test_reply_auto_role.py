@@ -91,3 +91,22 @@ def test_multiple_emoji_are_ambiguous_and_abstain():
     from scripts.reply_auto_role import infer_emoji_role
 
     assert infer_emoji_role("🤡😎").role == "unknown"
+
+
+def test_single_word_greetings_and_thanks_keep_their_speech_act():
+    for text,role in (
+        ("Привет!", "greeting"),
+        ("СПАСИБО", "thanks"),
+        ("Спать!", "goodnight"),
+    ):
+        decision = infer_sticker_role(text)
+        assert decision.role == role
+        assert decision.counter_queries
+
+
+def test_unclassified_short_cyrillic_word_blocks_emoji_substitution():
+    from scripts.reply_auto_role import has_readable_unclassified_ocr
+
+    for text in ("Нет", "НЕНАВИЖУ", "ЛАДНО"):
+        assert has_readable_unclassified_ocr(text)
+    assert not has_readable_unclassified_ocr("smilf wmiiy smiiy smile")

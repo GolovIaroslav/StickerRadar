@@ -164,3 +164,96 @@ def test_likely_garbled_ocr_still_allows_emoji_hint():
     )
     assert result.role == "friendly"
     assert result.media_ids == (1,)
+
+
+def test_role_filter_excludes_unrelated_food_and_refusal_replies():
+    rabbit = item(1, "ответить милым смущением на комплимент")
+    food = item(2, "пошутить что снова хочется есть")
+    refusal = item(3, "мягко отвергнуть нелепое предложение друга")
+    result = suggest_draft_reactions(
+        "smilf wmiiy smiiy smile", [food, refusal, rabbit], score,
+        source_emoji="😊",
+    )
+    assert result.role == "friendly"
+    assert result.media_ids == (1,)
+
+
+def test_goodnight_does_not_match_snova_eating():
+    bedtime = item(1, "пожелать другу спокойной ночи")
+    hungry = item(2, "пошутить что снова хочется есть")
+    result = suggest_draft_reactions(
+        "Спокойной ночи!", [hungry, bedtime], score,
+    )
+    assert result.media_ids == (1,)
+
+
+def test_insult_preview_requires_a_counter_reaction():
+    sarcastic = item(1, "в шутку возразить грубому подколу")
+    gloomy = item(2, "саркастично пожаловаться на тяжёлый будний день")
+    romantic = item(3, "ответить милым смущением на комплимент")
+    result = suggest_draft_reactions(
+        "дрочишь гнида", [gloomy, romantic, sarcastic], score,
+    )
+    assert result.role == "insult"
+    assert result.media_ids == (1,)
+
+
+def test_known_label_requires_specific_reply_usage():
+    label = item(1, "друг навешивает на тебя нелепый ярлык")
+    generic_agreement = item(2, "согласиться с шуткой друга")
+    result = suggest_draft_reactions(
+        "ваши сыновья становятся фембоями", [generic_agreement, label], score,
+    )
+    assert result.role == "label"
+    assert result.media_ids == (1,)
+
+
+def test_clear_role_without_specific_candidate_abstains():
+    irrelevant = item(1, "в компании предлагают нелепую прогулку")
+    result = suggest_draft_reactions(
+        "привет дружище", [irrelevant], score,
+    )
+    assert result.role == "greeting"
+    assert result.reason == "no_relevant_draft"
+    assert result.media_ids == ()
+
+
+def test_explicit_adult_banter_can_be_previewed_only_with_opt_in():
+    adult = item(1, "взрослые шутят про нижнее бельё")
+    adult["humor_mechanisms"] = ["sexual-innuendo"]
+    adult["text"] = "сильным женщинам трусы не нужны"
+
+    blocked = suggest_draft_reactions(
+        "лиса с пиздой", [adult], score
+    )
+    assert blocked.media_ids == ()
+
+    allowed = suggest_draft_reactions(
+        "лиса с пиздой", [adult], score, allow_adult_banter=True,
+    )
+    assert allowed.role == "adult_absurd"
+    assert allowed.media_ids == (1,)
+    assert allowed.reason == "offline_preview_only"
+
+
+def test_adult_preference_does_not_sexualize_non_adult_source():
+    adult = item(1, "взрослые шутят про нижнее бельё")
+    adult["humor_mechanisms"] = ["sexual-innuendo"]
+    regular = item(2, "ответить милым смущением на комплимент")
+    result = suggest_draft_reactions(
+        "smilf wmiiy smiiy smile", [adult, regular], score,
+        source_emoji="😊", allow_adult_banter=True,
+    )
+    assert result.role == "friendly"
+    assert result.media_ids == (2,)
+
+
+def test_adult_preference_cannot_override_serious_topic_abstention():
+    adult = item(1, "взрослые шутят про нижнее бельё")
+    adult["humor_mechanisms"] = ["sexual-innuendo"]
+    result = suggest_draft_reactions(
+        "котёнок действительно умер", [adult], score,
+        source_emoji="😉", allow_adult_banter=True,
+    )
+    assert result.reason == "ambiguous_serious_topic"
+    assert result.media_ids == ()
