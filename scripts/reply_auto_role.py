@@ -112,3 +112,87 @@ def infer_sticker_role(ocr_text: str) -> StickerRole:
     else:
         return _UNKNOWN
     return StickerRole(key, _ROLES[key])
+
+
+_EMOJI_ROLES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "❤": ("affection", _ROLES["affection"]),
+    "💖": ("affection", _ROLES["affection"]),
+    "💕": ("affection", _ROLES["affection"]),
+    "🥰": ("affection", _ROLES["affection"]),
+    "👍": ("agreement", _ROLES["interjection"]),
+    "✅": ("agreement", _ROLES["interjection"]),
+    "😊": ("friendly", (
+        "ответить на дружелюбную улыбку милой реакцией",
+        "весело порадоваться вместе с другом",
+    )),
+    "🙂": ("friendly", (
+        "ответить на дружелюбную улыбку милой реакцией",
+        "весело порадоваться вместе с другом",
+    )),
+    "😉": ("friendly", (
+        "ответить на дружелюбную улыбку милой реакцией",
+        "весело порадоваться вместе с другом",
+    )),
+    "😂": ("laughter", (
+        "посмеяться над смешной шуткой друга",
+        "ответить на очень забавную историю",
+    )),
+    "🤣": ("laughter", (
+        "посмеяться над смешной шуткой друга",
+        "ответить на очень забавную историю",
+    )),
+    "😆": ("laughter", (
+        "посмеяться над смешной шуткой друга",
+        "ответить на очень забавную историю",
+    )),
+    "😴": ("goodnight", _ROLES["goodnight"]),
+    "💤": ("goodnight", _ROLES["goodnight"]),
+    "🌙": ("goodnight", _ROLES["goodnight"]),
+    "😔": ("sad", (
+        "сочувствие и поддержка без насмешек",
+        "поддержать грустного друга",
+    )),
+    "😢": ("sad", (
+        "сочувствие и поддержка без насмешек",
+        "поддержать грустного друга",
+    )),
+    "😭": ("sad", (
+        "сочувствие и поддержка без насмешек",
+        "поддержать грустного друга",
+    )),
+    "🤡": ("self_mockery", (
+        "друг в шутку выставляет себя клоуном",
+        "подколоть нелепую ошибку",
+    )),
+    "😳": ("embarrassment", (
+        "друг смущается после неловкого признания",
+        "шутливо поддержать застенчивого друга",
+    )),
+    "👋": ("greeting", _ROLES["greeting"]),
+    "❓": ("question", _ROLES["question"]),
+    "🤔": ("question", _ROLES["question"]),
+    "🥳": ("celebration", (
+        "поздравить друга с победой",
+        "смешная радостная реакция на успех",
+    )),
+    "🎉": ("celebration", (
+        "поздравить друга с победой",
+        "смешная радостная реакция на успех",
+    )),
+}
+_SENSITIVE_EMOJI = {"🆘", "🚨", "⚠"}
+
+
+def infer_emoji_role(emoji: str) -> StickerRole:
+    """A narrow optional hint from Telegram metadata, never source intent proof.
+
+    Animal, decoration, identity and composite emoji are intentionally unknown.
+    Emoji hints must not override OCR or an ambiguous serious situation.
+    """
+    norm = emoji.strip().replace("\ufe0f", "")
+    if norm in _SENSITIVE_EMOJI:
+        return StickerRole("unknown", (), "sensitive_emoji")
+    match = _EMOJI_ROLES.get(norm)
+    if not match:
+        return _UNKNOWN
+    return StickerRole(match[0], match[1], "emoji_hint_unverified")

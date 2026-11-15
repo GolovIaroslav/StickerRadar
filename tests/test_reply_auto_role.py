@@ -51,3 +51,43 @@ def test_question_has_distinct_reply_role():
     decision = infer_sticker_role("Ты вообще меня слышишь?")
     assert decision.role == "question"
     assert decision.counter_queries
+
+
+def test_emoji_hint_fills_unknown_ocr_without_guessing_animals():
+    from scripts.reply_auto_role import infer_emoji_role
+
+    assert infer_emoji_role("❤️").role == "affection"
+    assert infer_emoji_role("❤").role == "affection"
+    assert infer_emoji_role("👍").role == "agreement"
+    assert infer_emoji_role("😊").role == "friendly"
+    for value in ("🦊", "🐱", "🖼", "🌟", "👺", "🫄", "", "🤨🤨"):
+        assert infer_emoji_role(value).role == "unknown"
+
+
+def test_danger_emoji_does_not_turn_into_joke():
+    from scripts.reply_auto_role import infer_emoji_role
+
+    for value in ("🆘", "🚨", "🆘️"):
+        role = infer_emoji_role(value)
+        assert role.role == "unknown"
+        assert role.reason == "sensitive_emoji"
+
+
+def test_emoji_is_not_permitted_to_override_explicit_ocr():
+    from scripts.reply_auto_role import infer_emoji_role, infer_sticker_role
+
+    assert infer_sticker_role("иди нахуй гнида").role == "insult"
+    assert infer_emoji_role("❤️").role == "affection"
+
+
+def test_emoji_gives_context_for_known_weak_ocr():
+    from scripts.reply_auto_role import infer_emoji_role, infer_sticker_role
+
+    assert infer_sticker_role("smilf wmiiy smiiy smile").role == "unknown"
+    assert infer_emoji_role("😊").role == "friendly"
+
+
+def test_multiple_emoji_are_ambiguous_and_abstain():
+    from scripts.reply_auto_role import infer_emoji_role
+
+    assert infer_emoji_role("🤡😎").role == "unknown"

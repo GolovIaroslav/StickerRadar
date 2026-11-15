@@ -11,8 +11,8 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from scripts.reply_auto_role import infer_sticker_role
-from scripts.reply_catalog_experiment import _avoid_matches
+from scripts.reply_auto_role import infer_emoji_role, infer_sticker_role
+from scripts.reply_catalog_experiment import Situation, _eligible
 from scripts.reply_ocr_similarity import make_ocr_similarity_scorer
 
 
@@ -30,6 +30,7 @@ def suggest_draft_reactions(
     lexical_scorer: Callable[[list[str], dict], float],
     *,
     limit: int = 3,
+    source_emoji: str = "",
 ) -> DraftPreview:
     """Return only provisional candidate IDs from a *sticker*, never an answer.
 
@@ -39,14 +40,20 @@ def suggest_draft_reactions(
     if limit < 1:
         raise ValueError("limit must be positive")
     inferred = infer_sticker_role(source_ocr)
+    if not inferred.counter_queries and inferred.reason != "ambiguous_serious_topic" and source_emoji:
+        # Emoji is just a weak, creator-supplied signal, not evidence of real
+        # conversational context. Never override meaningful OCR or risk vetoes.
+        inferred = infer_emoji_role(source_emoji)
     if not inferred.counter_queries:
         return DraftPreview(inferred.role, (), (), inferred.reason)
 
+    # OCR and emoji do NOT prove consent or real-world context. In draft
+    # previews, categorically exclude adult/dark candidates by default,
+    # alongside avoid_when and quarantine gates from the shared filter.
+    source = Situation(scenario=source_ocr)
     candidates = [
         entry for entry in entries
-        if entry.get("tag_status") != "quarantine"
-        and "avoid_when" in entry
-        and not _avoid_matches(source_ocr, entry["avoid_when"])
+        if _eligible(entry, source, allow_drafts=True)
     ]
     if not candidates:
         return DraftPreview(inferred.role, (), (), "no_unblocked_drafts")

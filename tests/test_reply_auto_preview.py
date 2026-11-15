@@ -67,3 +67,66 @@ def test_avoid_when_veto_can_exclude_candidate():
     ]
     result = suggest_draft_reactions("привет дружище", entries, score)
     assert 1 not in result.media_ids
+
+
+def test_emoji_fallback_only_on_unknown_ocr():
+    entries = [
+        item(1, "ответить на дружелюбную улыбку милой реакцией"),
+        item(2, "в ответ пожелать спокойной ночи"),
+    ]
+    unknown = suggest_draft_reactions(
+        "smilf wmiiy smiiy smile", entries, score, source_emoji="😊"
+    )
+    assert unknown.role == "friendly"
+    assert 1 in unknown.media_ids
+
+    explicit = suggest_draft_reactions(
+        "спокойной ночи", entries, score, source_emoji="😊"
+    )
+    assert explicit.role == "goodnight"
+    assert explicit.media_ids[0] == 2
+
+
+def test_emoji_fallback_does_not_guess_from_animal_or_alarm():
+    entries = [item(1, "весело поддержать смешное восклицание")]
+    for emoji in ("🐱", "🦊", "🚨", "🆘", "🌟"):
+        result = suggest_draft_reactions(
+            "plusgolos ru plusgolos ru", entries, score, source_emoji=emoji
+        )
+        assert result.media_ids == ()
+
+
+def test_sensitive_ocr_blocks_emoji_fallback_regardless_of_emoji():
+    entries = [item(1, "ответить на дружелюбную улыбку милой реакцией")]
+    result = suggest_draft_reactions(
+        "котенок действительно умер", entries, score, source_emoji="😊"
+    )
+    assert result.media_ids == ()
+    assert result.reason == "ambiguous_serious_topic"
+
+
+def test_emoji_only_context_does_not_enable_sexual_or_dark_replies():
+    safe = item(1, "подколоть нелепую ошибку")
+    sexual = item(2, "подколоть нелепую ошибку")
+    sexual["text"] = "я знаю что ты дрочишь"
+    sexual["humor_mechanisms"] = ["sexual-innuendo"]
+    dark = item(3, "подколоть нелепую ошибку")
+    dark["text"] = "котенок умер"
+    dark["humor_mechanisms"] = ["gallows-humor"]
+
+    result = suggest_draft_reactions(
+        "ты кажется уронил", [sexual, dark, safe], score,
+        source_emoji="🤡", limit=3,
+    )
+    assert result.role == "self_mockery"
+    assert result.media_ids == (1,)
+
+
+def test_textual_source_does_not_auto_enable_explicit_memes():
+    sexual = item(2, "взрослые обмениваются абсурдными пошлыми шутками")
+    sexual["humor_mechanisms"] = ["sexual-innuendo"]
+    sexual["text"] = "секс"
+    result = suggest_draft_reactions(
+        "лиса с пиздой", [sexual], score, source_emoji="🦊"
+    )
+    assert result.media_ids == ()
