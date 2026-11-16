@@ -1,6 +1,7 @@
 """Auto-generated conversational-role previews never imply human approval."""
 
 from scripts.reply_auto_preview import suggest_draft_reactions
+from scripts.reply_auto_role import StickerRole
 
 
 def item(mid: int, when: str, *, pack=None, avoid=None):
@@ -69,13 +70,15 @@ def test_avoid_when_veto_can_exclude_candidate():
     assert 1 not in result.media_ids
 
 
-def test_emoji_fallback_only_on_unknown_ocr():
+def test_visual_hint_only_used_for_unreadable_ocr():
     entries = [
         item(1, "ответить на дружелюбную улыбку милой реакцией"),
         item(2, "в ответ пожелать спокойной ночи"),
     ]
     unknown = suggest_draft_reactions(
-        "smilf wmiiy smiiy smile", entries, score, source_emoji="😊"
+        "smilf wmiiy smiiy smile", entries, score, source_emoji="😊",
+        visual_role=StickerRole("friendly", ("ответить на дружелюбную улыбку милой реакцией",)),
+        visual_risk_topics=frozenset(),
     )
     assert unknown.role == "friendly"
     assert 1 in unknown.media_ids
@@ -105,7 +108,7 @@ def test_sensitive_ocr_blocks_emoji_fallback_regardless_of_emoji():
     assert result.reason == "ambiguous_serious_topic"
 
 
-def test_emoji_only_context_does_not_enable_sexual_or_dark_replies():
+def test_visual_context_does_not_enable_sexual_or_dark_replies():
     safe = item(1, "подколоть нелепую ошибку")
     sexual = item(2, "подколоть нелепую ошибку")
     sexual["text"] = "я знаю что ты дрочишь"
@@ -117,6 +120,8 @@ def test_emoji_only_context_does_not_enable_sexual_or_dark_replies():
     result = suggest_draft_reactions(
         "smilf wmiiy smiiy smile", [sexual, dark, safe], score,
         source_emoji="🤡", limit=3,
+        visual_role=StickerRole("self_mockery", ("подколоть нелепую ошибку",)),
+        visual_risk_topics=frozenset(),
     )
     assert result.role == "self_mockery"
     assert result.media_ids == (1,)
@@ -157,10 +162,12 @@ def test_unclassified_english_phrase_does_not_inherit_emoji_meaning():
     assert result.reason == "readable_ocr_unclassified"
 
 
-def test_likely_garbled_ocr_still_allows_emoji_hint():
+def test_likely_garbled_ocr_requires_visual_hint():
     entries = [item(1, "ответить на дружелюбную улыбку милой реакцией")]
     result = suggest_draft_reactions(
-        "smilf wmiiy smiiy smile", entries, score, source_emoji="😊"
+        "smilf wmiiy smiiy smile", entries, score, source_emoji="😊",
+        visual_role=StickerRole("friendly", ("ответить на дружелюбную улыбку милой реакцией",)),
+        visual_risk_topics=frozenset(),
     )
     assert result.role == "friendly"
     assert result.media_ids == (1,)
@@ -173,6 +180,8 @@ def test_role_filter_excludes_unrelated_food_and_refusal_replies():
     result = suggest_draft_reactions(
         "smilf wmiiy smiiy smile", [food, refusal, rabbit], score,
         source_emoji="😊",
+        visual_role=StickerRole("friendly", ("ответить милым смущением на комплимент",)),
+        visual_risk_topics=frozenset(),
     )
     assert result.role == "friendly"
     assert result.media_ids == (1,)
@@ -243,6 +252,8 @@ def test_adult_preference_does_not_sexualize_non_adult_source():
     result = suggest_draft_reactions(
         "smilf wmiiy smiiy smile", [adult, regular], score,
         source_emoji="😊", allow_adult_banter=True,
+        visual_role=StickerRole("friendly", ("ответить милым смущением на комплимент",)),
+        visual_risk_topics=frozenset(),
     )
     assert result.role == "friendly"
     assert result.media_ids == (2,)
@@ -362,3 +373,37 @@ def test_visual_role_without_ocr_needs_specific_counter_queries():
     )
     assert result.media_ids == ()
     assert result.reason == "unresolved_visual_meaning"
+
+
+def test_unverified_emoji_cannot_authorize_a_reply_from_textless_source():
+    entries = [
+        item(1, "пожелать другу спокойной ночи"),
+        item(2, "ответить на приветствие друга"),
+        item(3, "ответить милым смущением на комплимент"),
+    ]
+    for emoji in ("😴", "👋", "🥰", "🤔", "❤️"):
+        result = suggest_draft_reactions("", entries, score, source_emoji=emoji)
+        assert result.media_ids == ()
+        assert result.reason == "unverified_visual_context"
+
+
+def test_garbled_ocr_and_emoji_cannot_establish_context():
+    entry = item(1, "ответить на дружелюбную улыбку милой реакцией")
+    result = suggest_draft_reactions(
+        "smilf wmiiy smiiy smile", [entry], score,
+        source_emoji="😊", allow_adult_banter=True,
+    )
+    assert result.media_ids == ()
+    assert result.reason == "unverified_visual_context"
+
+
+def test_explicit_text_role_is_not_overridden_by_mismatching_emoji():
+    entries = [
+        item(1, "пожелать другу спокойной ночи"),
+        item(2, "ответить на приветствие друга"),
+    ]
+    result = suggest_draft_reactions(
+        "привет дружище", entries, score, source_emoji="😴",
+    )
+    assert result.role == "greeting"
+    assert result.media_ids == (2,)

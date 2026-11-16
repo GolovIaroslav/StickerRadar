@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from scripts.reply_auto_role import (
     StickerRole,
     has_readable_unclassified_ocr,
-    infer_emoji_role,
     infer_sticker_role,
 )
 from scripts.reply_catalog_experiment import Situation, _eligible
@@ -108,11 +107,12 @@ def suggest_draft_reactions(
         if not inferred.counter_queries:
             inferred = visual_role
     elif not inferred.counter_queries and inferred.reason != "ambiguous_serious_topic" and source_emoji:
-        # Without a visual observation, emoji remains an unverified hint,
-        # allowed only for unreadable text in this offline experiment.
+        # Creator-assigned emoji is not a description of the actual image.
+        # A previously unseen, textless sticker needs independently observed
+        # visual meaning and risk assessment rather than emoji guessing.
         if has_readable_unclassified_ocr(source_ocr):
             return DraftPreview("unknown", (), (), "readable_ocr_unclassified")
-        inferred = infer_emoji_role(source_emoji)
+        return DraftPreview("unknown", (), (), "unverified_visual_context")
     if not inferred.counter_queries:
         return DraftPreview(inferred.role, (), (), inferred.reason)
 
