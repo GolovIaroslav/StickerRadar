@@ -7,6 +7,8 @@ Data and its copyright remain with the dataset owners.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
@@ -59,6 +61,40 @@ def _validate(cases: Any) -> list[dict]:
             raise ValueError("invalid candidate pool or ground truth")
         result.append(case)
     return result
+
+
+def split_dstc10_by_opening(
+    cases: Any, *, modulus: int = 5, remainder: int = 0,
+) -> tuple[tuple[dict, ...], tuple[dict, ...]]:
+    """Partition by first TWO dialogue turns, not independent reply rows.
+
+    A single original conversation in DSTC10 validation can yield several
+    different reply instances. Naive row splitting would leak its dialogue
+    into both training and evaluation. This stable 80/20 group split avoids
+    that leakage for the default modulus=5/remainder=0.
+
+    Training labels in the returned cases must NEVER be passed into a test
+    ranker; use public_dstc10_task2_inputs on the evaluation partition.
+    """
+    if (
+        type(modulus) is not int or modulus < 2
+        or type(remainder) is not int or not 0 <= remainder < modulus
+    ):
+        raise ValueError("invalid group split modulus or remainder")
+    validated = _validate(cases)
+    train, evaluation = [], []
+    for case in validated:
+        if len(case["history"]) < 2:
+            raise ValueError("at least two history turns needed to group dialogues")
+        prefix = json.dumps(
+            case["history"][:2], sort_keys=True, ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        digest = hashlib.sha256(prefix.encode("utf-8")).hexdigest()
+        (evaluation if int(digest[:12], 16) % modulus == remainder else train).append(case)
+    if not train or not evaluation:
+        raise ValueError("both group-disjoint partitions must be nonempty")
+    return tuple(train), tuple(evaluation)
 
 
 def public_dstc10_task2_inputs(cases: Any) -> tuple[PublicStickerCase, ...]:

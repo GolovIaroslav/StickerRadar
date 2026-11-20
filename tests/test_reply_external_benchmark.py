@@ -106,3 +106,59 @@ def test_provenance_and_conversation_target_text_not_misrepresented():
     assert view.history[-1]["txt"] == "明天什么班？"
     assert view.target_reply_text_is_in_history is True
     assert view.has_independently_verified_humor is False
+
+
+
+def test_validation_split_keeps_all_turns_of_a_conversation_together():
+    from scripts.reply_external_benchmark import (
+        split_dstc10_by_opening,
+    )
+
+    cases = []
+    for i in range(35):
+        record = official_case()
+        record["history"][0]["txt"] = f"Conversation {i} starts here"
+        cases.append(record)
+        sibling = copy.deepcopy(record)
+        sibling["history"][-1]["txt"] = f"Different later reply {i}"
+        cases.append(sibling)
+    train, heldout = split_dstc10_by_opening(cases)
+    assert len(train) + len(heldout) == len(cases)
+    assert train and heldout
+    for i in range(35):
+        a = cases[2 * i]
+        b = cases[2 * i + 1]
+        assert (a in train) == (b in train)
+        assert (a in heldout) == (b in heldout)
+    assert split_dstc10_by_opening(cases) == (train, heldout)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"modulus": True},
+    {"modulus": 1},
+    {"modulus": 0},
+    {"modulus": 5, "remainder": 5},
+    {"modulus": 5, "remainder": -1},
+    {"modulus": 5, "remainder": True},
+])
+def test_group_split_configuration_fails_closed(kwargs):
+    from scripts.reply_external_benchmark import split_dstc10_by_opening
+
+    with pytest.raises(ValueError):
+        split_dstc10_by_opening([official_case()], **kwargs)
+
+
+def test_group_split_requires_two_earlier_turns():
+    from scripts.reply_external_benchmark import split_dstc10_by_opening
+
+    bad = official_case()
+    bad["history"] = bad["history"][:1]
+    with pytest.raises(ValueError):
+        split_dstc10_by_opening([bad])
+
+
+def test_group_split_refuses_undefined_empty_group_partition():
+    from scripts.reply_external_benchmark import split_dstc10_by_opening
+
+    with pytest.raises(ValueError):
+        split_dstc10_by_opening([official_case(), official_case()])
