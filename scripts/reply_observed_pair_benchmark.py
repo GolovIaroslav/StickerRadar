@@ -207,6 +207,8 @@ def evaluate_temporal_replies(
         "candidate_inventory_size": len(inventory),
         "target_known_in_training_inventory": known,
         "target_unseen_in_training_inventory": n - known,
+        # Explicitly bound any recall@K achieved by ID-only, pre-cutoff candidates.
+        "max_possible_inventory_recall": round(known / n, 6),
         "source_seen_in_training": sum(
             event.source_sticker in source_freq for event in evaluation
         ),

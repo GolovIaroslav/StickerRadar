@@ -137,3 +137,27 @@ def test_null_author_records_are_kept_but_not_counted_as_cross_user_evidence():
     found = extract_direct_sticker_replies(rows)
     assert len(found) == 1
     assert found[0].reply_sticker == "VALID"
+
+
+
+def test_historical_inventory_ceiling_explains_unseen_targets():
+    result = evaluate_temporal_replies(synthetic_sequence())
+    # Only 3 of 4 later reply stickers existed before the cutoff.
+    # No ranker restricted to those IDs can exceed 75% recall.
+    assert result["max_possible_inventory_recall"] == .75
+    assert all(
+        result["rankers"][name]["recall_at_10"] <= result["max_possible_inventory_recall"]
+        for name in result["rankers"]
+    )
+
+
+def test_historical_inventory_ceiling_zero_when_all_test_stickers_are_new():
+    rows = synthetic_sequence()
+    for message in rows:
+        if message["message_id"] in {f"reply-{i}" for i in range(16, 20)}:
+            message["sticker"] = "NEW_ONLY_" + message["message_id"]
+    result = evaluate_temporal_replies(rows)
+    assert result["status"] == "evaluated"
+    assert result["target_known_in_training_inventory"] == 0
+    assert result["max_possible_inventory_recall"] == 0.0
+    assert all(score["hits_at_10"] == 0 for score in result["rankers"].values())
