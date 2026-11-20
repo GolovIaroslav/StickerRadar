@@ -407,3 +407,43 @@ def test_explicit_text_role_is_not_overridden_by_mismatching_emoji():
     )
     assert result.role == "greeting"
     assert result.media_ids == (2,)
+
+
+def test_offline_visual_anger_smugness_exhaustion_use_narrow_counter_intents():
+    cases = (
+        ("anger", "сердито отреагировать на нелепую реплику",
+         "друзья в шутку возмущены пустяковой подставой"),
+        ("smugness", "ответить самодовольной ухмылкой",
+         "хочется самодовольно принять комплимент"),
+        ("exhaustion", "ответить усталым сонным жестом",
+         "друг шутит что совсем устал после безобидного дела"),
+    )
+    for role, query, matching_when in cases:
+        result = suggest_draft_reactions(
+            "", [
+                item(11, "пожелать другу спокойной ночи"),
+                item(12, "друзья смеются над абсурдной фразой"),
+                item(13, matching_when),
+            ], lambda tokens, entry: 1.0,
+            visual_role=StickerRole(role, (query,)),
+            visual_risk_topics=frozenset(),
+        )
+        assert result.role == role
+        assert result.media_ids == (13,), (role, result)
+
+
+def test_new_visual_role_intents_keep_risk_and_text_conflict_vetoes():
+    entry = item(13, "друзья в шутку возмущены пустяковой подставой")
+    role = StickerRole("anger", ("сердито отреагировать на нелепую реплику",))
+    risk = suggest_draft_reactions(
+        "", [entry], score, visual_role=role,
+        visual_risk_topics=frozenset({"threat"}),
+    )
+    assert risk.media_ids == ()
+    assert risk.reason == "unresolved_visual_risks"
+    conflict = suggest_draft_reactions(
+        "привет дружище", [entry], score, visual_role=role,
+        visual_risk_topics=frozenset(),
+    )
+    assert conflict.media_ids == ()
+    assert conflict.reason == "text_visual_role_conflict"
