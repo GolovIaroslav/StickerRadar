@@ -47,6 +47,7 @@ class StickerSetMeta:
     short_name: str
     title: str
     count: int
+    hash: int = 0
 
 
 @dataclass
@@ -183,6 +184,7 @@ class TgUserClient:
                     short_name=s.short_name,
                     title=s.title,
                     count=s.count,
+                    hash=s.hash,
                 )
             )
         return sets

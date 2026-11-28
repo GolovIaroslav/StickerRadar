@@ -75,6 +75,15 @@ async def _run_metadata_sync(limit: int | None, client: TgUserClient | None = No
         if limit is not None:
             sets = sets[:limit]
         for i, set_meta in enumerate(sets, start=1):
+            pack_hash = int(getattr(set_meta, "hash", 0) or 0)
+            cache_key = f"installed_pack_hash:{set_meta.id}" if pack_hash else None
+            fingerprint = f"{pack_hash}:{set_meta.count}"
+            if cache_key and db.get_app_state(cache_key) == fingerprint:
+                cached_ids = db.list_installed_pack_ids(str(set_meta.id))
+                if len(cached_ids) == set_meta.count:
+                    installed_ids.update(cached_ids)
+                    print(f"Pack {i}/{len(sets)}: {set_meta.title!r} (unchanged, skipped)")
+                    continue
             print(f"Pack {i}/{len(sets)}: {set_meta.title!r} ({set_meta.count} stickers)")
             docs = await c.get_sticker_set_documents(set_meta)
             if set_meta.count > 0 and not docs:
@@ -91,6 +100,8 @@ async def _run_metadata_sync(limit: int | None, client: TgUserClient | None = No
             for doc in docs:
                 _upsert_sticker(doc, is_installed=True)
                 installed_ids.add(doc.tg_document_id)
+            if cache_key:
+                db.set_app_state(cache_key, fingerprint)
 
         print("Syncing favorite stickers…")
         favs = await c.get_favorite_stickers()

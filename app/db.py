@@ -1097,6 +1097,18 @@ def get_status_counts() -> dict[str, int]:
     }
 
 
+def list_installed_pack_ids(set_id: str) -> set[str]:
+    """Reuse an installed pack only when none of its files still need downloading."""
+    rows = get_conn().execute(
+        "SELECT tg_document_id, download_status FROM media_items "
+        "WHERE set_id=? AND is_installed=1",
+        (set_id,),
+    ).fetchall()
+    if any(row["download_status"] != "ok" for row in rows):
+        return set()
+    return {row["tg_document_id"] for row in rows}
+
+
 def get_app_state(key: str) -> str | None:
     row = get_conn().execute("SELECT value FROM app_state WHERE key=?", (key,)).fetchone()
     return row["value"] if row else None
