@@ -196,3 +196,25 @@ def test_reply_ranking_excludes_removed_media_but_keeps_favorites_and_saved_gifs
     )
     assert {item.media_id for item in candidates} == {2, 4, 5}
     assert all(item.media_id not in (1, 3) for item in candidates)
+
+
+
+@pytest.mark.parametrize(
+    ("ocr_text", "intent"),
+    [
+        ("", None),
+        ("   ", {"retrieval_queries": ["сильная ответочка"], "desired_reply_role": "sarcasm"}),
+    ],
+)
+def test_reply_ranking_abstains_when_no_inbound_media_signal(
+    monkeypatch, ocr_text, intent,
+):
+    from app import replies
+
+    def unexpectedly_load_model():
+        raise AssertionError("Must not load an embedder without input evidence")
+
+    monkeypatch.setattr(replies, "_get_embedder", unexpectedly_load_model)
+    assert replies.rank_reply_candidates(
+        image_vectors=[], ocr_text=ocr_text, intent=intent, top_k=10
+    ) == []

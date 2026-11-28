@@ -118,6 +118,10 @@ def rank_reply_candidates(
     only a small relevance signal, so a duplicate of the incoming sticker cannot
     outrank a stronger response reaction.
     """
+    if len(image_vectors) == 0 and not ocr_text.strip():
+        # An intent hint alone is not observed inbound media. Do not infer
+        # the first preset response profile from an entirely empty source.
+        return []
     embedder = _get_embedder()
     cache: _EmbedCache = _load(embedder.model_name)
     if not cache.media_ids and not cache.text_media_ids:
