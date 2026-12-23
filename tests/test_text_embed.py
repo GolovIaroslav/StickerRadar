@@ -162,3 +162,92 @@ def test_healthy_local_server_must_report_correct_model_file(monkeypatch, tmp_pa
     desired.unlink()
     with pytest.raises(ModelNotInstalled, match="Qwen3 embedding model"):
         text_embed.TextEmbedder()._health()
+
+
+def test_text_embedder_idle_seconds_and_unload(monkeypatch, tmp_path):
+    from app import text_embed
+
+    monkeypatch.setattr(text_embed.config, "TEXT_EMBED_BACKEND", "llamacpp")
+    model_file = tmp_path / "qwen.gguf"
+    model_file.write_bytes(b"fixture")
+    monkeypatch.setattr(text_embed.config, "TEXT_EMBED_MODEL_PATH", str(model_file))
+
+    class _FakeProc:
+        def __init__(self):
+            self.terminated = False
+
+        def poll(self):
+            return 0 if self.terminated else None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    now = [100.0]
+    monkeypatch.setattr(text_embed.time, "monotonic", lambda: now[0])
+
+    embedder = text_embed.TextEmbedder()
+    assert embedder.idle_seconds() == 0.0
+
+    proc = _FakeProc()
+    embedder._process = proc
+    embedder._last_use = 100.0
+    now[0] = 285.0
+    assert embedder.idle_seconds() == 185.0
+
+    embedder._in_flight = 1
+    assert embedder.idle_seconds() == 0.0
+    embedder._in_flight = 0
+
+    assert embedder.unload() is True
+    assert proc.terminated is True
+    assert embedder.idle_seconds() == 0.0
+    assert embedder.unload() is False
+
+
+def test_idle_unload_task_unloads_text_embedder(monkeypatch):
+    import asyncio
+
+    from app import embeddings, main, search, text_embed
+
+    monkeypatch.setattr(main.config, "MODEL_IDLE_UNLOAD_SEC", 180)
+
+    class _DummyImageEmb:
+        def idle_seconds(self):
+            return 0.0
+
+        def unload(self):
+            raise AssertionError("image embedder should not unload")
+
+    class _DummyTextEmb:
+        def __init__(self):
+            self.unloaded = False
+
+        def idle_seconds(self):
+            return 200.0 if not self.unloaded else 0.0
+
+        def unload(self):
+            self.unloaded = True
+            return True
+
+    text_emb = _DummyTextEmb()
+    cache_cleared = {"done": False}
+    monkeypatch.setattr(embeddings, "get_shared_embedder", lambda: _DummyImageEmb())
+    monkeypatch.setattr(text_embed, "get_existing_shared_text_embedder", lambda: text_emb)
+    monkeypatch.setattr(search, "cache_idle_seconds", lambda: 0.0 if cache_cleared["done"] else 200.0)
+    monkeypatch.setattr(
+        search,
+        "release_idle_cache",
+        lambda: (cache_cleared.__setitem__("done", True) or True),
+    )
+
+    async def fake_sleep(_sec):
+        if text_emb.unloaded:
+            raise asyncio.CancelledError()
+
+    monkeypatch.setattr(main.asyncio, "sleep", fake_sleep)
+    asyncio.run(main._idle_unload_task())
+    assert text_emb.unloaded is True
+    assert cache_cleared["done"] is True

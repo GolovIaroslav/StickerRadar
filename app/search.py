@@ -12,8 +12,11 @@ If lexical legs return no results the search falls back to semantic legs only.
 """
 from __future__ import annotations
 
+import ctypes
+import gc
 import logging
 import re
+import time
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -68,6 +71,7 @@ class _EmbedCache:
 
 
 _cache: dict[str, _EmbedCache] = {}
+_last_cache_use: float = 0.0
 
 # Calibrated on the frozen 20-case OCR corpus. Below this Qwen score, a query
 # has not established enough textual evidence to let OCR semantics outrank the
@@ -76,10 +80,34 @@ _DEDICATED_TEXT_MIN_CONFIDENCE = 0.45
 
 
 def invalidate_cache() -> None:
+    global _last_cache_use
     _cache.clear()
+    _last_cache_use = 0.0
+
+
+def cache_idle_seconds() -> float:
+    """Seconds since the in-memory embedding cache was last used (0 if empty)."""
+    if not _cache or _last_cache_use == 0.0:
+        return 0.0
+    return time.monotonic() - _last_cache_use
+
+
+def release_idle_cache() -> bool:
+    """Clear in-memory embedding matrices and hint glibc to return freed RAM to OS."""
+    if not _cache:
+        return False
+    invalidate_cache()
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+    return True
 
 
 def _load(model_name: str) -> _EmbedCache:
+    global _last_cache_use
+    _last_cache_use = time.monotonic()
     conn = db.get_conn()
     # Counts alone miss re-embedded vectors and edited metadata. total_changes
     # tracks this connection; data_version tracks commits from other connections.

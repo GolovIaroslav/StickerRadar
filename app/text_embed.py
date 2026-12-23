@@ -33,6 +33,8 @@ class TextEmbedder:
             raise EmbedError("TEXT_EMBED_SERVER_HOST must be 127.0.0.1")
         self._process: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
+        self._last_use: float = 0.0
+        self._in_flight: int = 0
         atexit.register(self.unload)
 
     def model_id(self) -> str:
@@ -54,45 +56,64 @@ class TextEmbedder:
         if prefix.endswith("Query:"):
             prefix += " "
         prepared = [prefix + text for text in texts]
-        self._ensure_server()
+        with self._lock:
+            self._in_flight += 1
+            self._last_use = time.monotonic()
+        try:
+            self._ensure_server()
 
-        vectors: list[np.ndarray] = []
-        for start in range(0, len(prepared), _BATCH_SIZE):
-            chunk = prepared[start : start + _BATCH_SIZE]
-            body = json.dumps({"input": chunk, "model": self.model_id()}).encode()
-            request = urllib.request.Request(
-                f"{self._base_url()}/v1/embeddings",
-                data=body,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=600) as response:
-                    payload = json.loads(response.read())
-            except (OSError, ValueError) as exc:
-                raise EmbedError(f"Text embedding server request failed: {exc}") from exc
-
-            rows = sorted(payload.get("data", []), key=lambda row: row.get("index", 0))
-            if len(rows) != len(chunk):
-                raise EmbedError(
-                    f"Text embedding server returned {len(rows)} vectors for {len(chunk)} inputs"
+            vectors: list[np.ndarray] = []
+            for start in range(0, len(prepared), _BATCH_SIZE):
+                chunk = prepared[start : start + _BATCH_SIZE]
+                body = json.dumps({"input": chunk, "model": self.model_id()}).encode()
+                request = urllib.request.Request(
+                    f"{self._base_url()}/v1/embeddings",
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
                 )
-            for row in rows:
-                vector = np.asarray(row["embedding"], dtype=np.float32)
-                norm = float(np.linalg.norm(vector))
-                if vector.ndim != 1 or not np.isfinite(vector).all() or norm < 1e-8:
-                    raise EmbedError("Text embedding server returned an invalid vector")
-                vectors.append((vector / norm).astype(np.float32, copy=False))
-        return vectors
+                try:
+                    with urllib.request.urlopen(request, timeout=600) as response:
+                        payload = json.loads(response.read())
+                except (OSError, ValueError) as exc:
+                    raise EmbedError(f"Text embedding server request failed: {exc}") from exc
+
+                rows = sorted(payload.get("data", []), key=lambda row: row.get("index", 0))
+                if len(rows) != len(chunk):
+                    raise EmbedError(
+                        f"Text embedding server returned {len(rows)} vectors for {len(chunk)} inputs"
+                    )
+                for row in rows:
+                    vector = np.asarray(row["embedding"], dtype=np.float32)
+                    norm = float(np.linalg.norm(vector))
+                    if vector.ndim != 1 or not np.isfinite(vector).all() or norm < 1e-8:
+                        raise EmbedError("Text embedding server returned an invalid vector")
+                    vectors.append((vector / norm).astype(np.float32, copy=False))
+            return vectors
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+                self._last_use = time.monotonic()
 
     def embed_text(self, text: str, *, is_query: bool = False) -> np.ndarray:
         return self.embed_texts([text], is_query=is_query)[0]
+
+    def idle_seconds(self) -> float:
+        """Seconds since last embed call while an owned llama-server is running."""
+        with self._lock:
+            process = self._process
+            last_use = self._last_use
+            in_flight = self._in_flight
+        if in_flight > 0 or process is None or process.poll() is not None or last_use == 0.0:
+            return 0.0
+        return time.monotonic() - last_use
 
     def unload(self) -> bool:
         """Terminate the llama-server process started by this client, if any."""
         with self._lock:
             process = self._process
             self._process = None
+            self._last_use = 0.0
         if process is None or process.poll() is not None:
             return False
         process.terminate()
@@ -206,6 +227,12 @@ def get_shared_text_embedder() -> TextEmbedder:
         if _shared is None:
             _shared = TextEmbedder()
     return _shared
+
+
+def get_existing_shared_text_embedder() -> TextEmbedder | None:
+    """Return the shared text embedder if already constructed, without creating one."""
+    with _shared_lock:
+        return _shared
 
 
 def unload_shared_text_embedder() -> bool:
